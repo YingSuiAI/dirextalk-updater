@@ -30,6 +30,14 @@ func TestControlJobRequiresAuthAndStrictDirectFields(t *testing.T) {
 			t.Fatalf("expected %s rejection, got %d: %s", field, response.Code, response.Body.String())
 		}
 	}
+	mixed := strings.TrimSuffix(valid, "}") + `,"plan_token":"opaque"}`
+	if response := postJSON(t, service.Handler(), controlJobsPath, mixed, testControlToken, ""); response.Code != http.StatusBadRequest {
+		t.Fatalf("mixed server/Agent request accepted: %d %s", response.Code, response.Body.String())
+	}
+	emptyPlan := strings.TrimSuffix(valid, "}") + `,"plan_token":""}`
+	if response := postJSON(t, service.Handler(), controlJobsPath, emptyPlan, testControlToken, ""); response.Code != http.StatusBadRequest {
+		t.Fatalf("standard request accepted an empty Agent field: %d %s", response.Code, response.Body.String())
+	}
 	for _, body := range []string{
 		`{"target_version":"1.0.3","idempotency_key":"2d4d8444-2b3d-4f8f-8503-910f58b5b1df","confirm":"apply_release_change"}`,
 		`{"target_version":"v1.0.3","idempotency_key":"request-1","confirm":"apply_release_change"}`,

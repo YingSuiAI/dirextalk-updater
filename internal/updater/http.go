@@ -37,6 +37,7 @@ type Service struct {
 	controlTokenHash string
 	now              func() time.Time
 	directRuntime    DirectJobRuntime
+	agentRuntime     AgentJobRuntime
 	jobEngine        *JobEngine
 	jobSignal        chan struct{}
 	logf             func(string, ...any)
@@ -51,6 +52,12 @@ type ServiceOption func(*Service)
 func WithDirectJobRuntime(runtime DirectJobRuntime) ServiceOption {
 	return func(service *Service) {
 		service.directRuntime = runtime
+	}
+}
+
+func WithAgentJobRuntime(runtime AgentJobRuntime) ServiceOption {
+	return func(service *Service) {
+		service.agentRuntime = runtime
 	}
 }
 
@@ -171,12 +178,24 @@ func (service *Service) serveHTTP(response http.ResponseWriter, request *http.Re
 }
 
 type createJobRequest struct {
-	TargetVersion  string `json:"target_version"`
-	IdempotencyKey string `json:"idempotency_key"`
+	TargetVersion        string
+	TargetVersionPresent bool
+	PlanToken            string
+	PlanTokenPresent     bool
+	IdempotencyKey       string
 	// ClientVersion remains accepted while older message servers migrate to the
 	// simplified contract. Central authorization, not this field, gates targets.
-	ClientVersion string `json:"client_version"`
-	Confirm       string `json:"confirm"`
+	ClientVersion        string
+	ClientVersionPresent bool
+	Confirm              string
+}
+
+type createJobWireRequest struct {
+	TargetVersion  strictJSONString `json:"target_version"`
+	PlanToken      strictJSONString `json:"plan_token"`
+	IdempotencyKey strictJSONString `json:"idempotency_key"`
+	ClientVersion  strictJSONString `json:"client_version"`
+	Confirm        strictJSONString `json:"confirm"`
 }
 
 type replayJobRequest struct {
@@ -219,14 +238,31 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 		writeAPIError(response, http.StatusUnauthorized, "control_token_required")
 		return
 	}
-	var input createJobRequest
-	if err := decodeControlRequest(response, request, &input, "job request"); err != nil {
+	var wire createJobWireRequest
+	if err := decodeControlRequest(response, request, &wire, "job request"); err != nil {
 		writeAPIError(response, http.StatusBadRequest, "invalid_request: "+err.Error())
 		return
 	}
+	input := createJobRequest{
+		TargetVersion: wire.TargetVersion.Value, TargetVersionPresent: wire.TargetVersion.Present,
+		PlanToken: wire.PlanToken.Value, PlanTokenPresent: wire.PlanToken.Present,
+		IdempotencyKey: wire.IdempotencyKey.Value,
+		ClientVersion:  wire.ClientVersion.Value, ClientVersionPresent: wire.ClientVersion.Present,
+		Confirm: wire.Confirm.Value,
+	}
 	input.TargetVersion = strings.TrimSpace(input.TargetVersion)
+	input.PlanToken = strings.TrimSpace(input.PlanToken)
 	input.IdempotencyKey = strings.TrimSpace(input.IdempotencyKey)
-	if _, err := parseCanonicalVersion("target_version", input.TargetVersion); err != nil || !canonicalUUIDPattern.MatchString(input.IdempotencyKey) || input.Confirm != applyConfirmation {
+	if input.PlanTokenPresent {
+		if service.agentRuntime == nil {
+			writeAPIError(response, http.StatusBadRequest, "invalid_request: unknown field plan_token")
+			return
+		}
+		service.createAgentJob(response, request, input)
+		return
+	}
+	_, targetErr := parseCanonicalVersion("target_version", input.TargetVersion)
+	if !input.TargetVersionPresent || targetErr != nil || !canonicalUUIDPattern.MatchString(input.IdempotencyKey) || input.Confirm != applyConfirmation {
 		writeAPIError(response, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -330,6 +366,148 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 	writeJSON(response, http.StatusAccepted, ticket)
 }
 
+func (service *Service) createAgentJob(response http.ResponseWriter, request *http.Request, input createJobRequest) {
+	if input.PlanToken == "" || input.TargetVersionPresent || input.ClientVersionPresent || !canonicalUUIDPattern.MatchString(input.IdempotencyKey) || input.Confirm != applyConfirmation {
+		writeAPIError(response, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if service.agentRuntime == nil {
+		writeAPIError(response, http.StatusServiceUnavailable, "agent_updater_not_ready")
+		return
+	}
+	planHash := tokenHash(input.PlanToken)
+	snapshot, err := service.store.Load(request.Context())
+	if err != nil {
+		writeAPIError(response, http.StatusInternalServerError, "state_read_failed")
+		return
+	}
+	if existingID, exists := snapshot.Idempotency[input.IdempotencyKey]; exists {
+		service.rotateAgentJobTicket(response, request, existingID, planHash)
+		return
+	}
+	plan, ok := snapshot.AgentPlans[planHash]
+	if !ok || !plan.ExpiresAt.After(service.now()) {
+		writeAPIError(response, http.StatusConflict, "plan_invalid_or_expired")
+		return
+	}
+	if hasActiveJob(snapshot) || snapshot.DesiredState != DesiredRunning {
+		writeAPIError(response, http.StatusConflict, "operation_in_progress")
+		return
+	}
+	if request.Context().Err() != nil {
+		return
+	}
+	releaseHostGate := service.hostGate.BeginMutation()
+	defer releaseHostGate()
+	if request.Context().Err() != nil {
+		return
+	}
+	status, err := service.agentRuntime.Inspect(request.Context())
+	if err != nil || status.CurrentVersion != plan.CurrentVersion {
+		writeAPIError(response, http.StatusConflict, "agent_release_changed")
+		return
+	}
+	server, serverErr := parseCanonicalVersion("message-server version", status.ServerVersion)
+	minimum, minimumErr := parseCanonicalVersion("minimum server version", plan.Release.MinimumServerVersion)
+	if serverErr != nil || minimumErr != nil || server.LessThan(minimum) {
+		writeAPIError(response, http.StatusConflict, "agent_requires_newer_server")
+		return
+	}
+
+	var ticket JobTicket
+	var rejection *mutationRejection
+	err = service.store.Update(request.Context(), func(state *RuntimeState) error {
+		if existingID, exists := state.Idempotency[input.IdempotencyKey]; exists {
+			job := state.Jobs[existingID]
+			if job.AgentPlanTokenHash != planHash {
+				return rejectMutation(http.StatusConflict, "idempotency_conflict")
+			}
+			return rotateAgentTicketInState(&ticket, state, job, service.now().UTC())
+		}
+		bound, ok := state.AgentPlans[planHash]
+		if !ok || !bound.ExpiresAt.After(service.now()) || bound != plan {
+			return rejectMutation(http.StatusConflict, "plan_invalid_or_expired")
+		}
+		if hasActiveJob(*state) || state.DesiredState != DesiredRunning {
+			return rejectMutation(http.StatusConflict, "operation_in_progress")
+		}
+		for _, existing := range state.Jobs {
+			if existing.AgentPlanTokenHash == planHash {
+				return rejectMutation(http.StatusConflict, "plan_already_used")
+			}
+		}
+		jobIDToken, tokenErr := randomToken(18)
+		if tokenErr != nil {
+			return rejectMutation(http.StatusInternalServerError, "token_generation_failed")
+		}
+		rawBearer, tokenErr := randomToken(32)
+		if tokenErr != nil {
+			return rejectMutation(http.StatusInternalServerError, "token_generation_failed")
+		}
+		now := service.now().UTC()
+		job := Job{
+			ID: "job_" + jobIDToken, Status: JobQueued, AgentRelease: &plan.Release,
+			AgentPlanTokenHash: planHash, BearerTokenHashes: []string{tokenHash(rawBearer)},
+			IdempotencyKey: input.IdempotencyKey, CurrentVersion: plan.CurrentVersion,
+			TargetVersion: plan.Release.Version, CurrentStep: JobStepValidate,
+			TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true,
+			LastSafeVersion: plan.CurrentVersion, CreatedAt: now, UpdatedAt: now,
+		}
+		state.Jobs[job.ID] = job
+		state.Idempotency[input.IdempotencyKey] = job.ID
+		state.DesiredState = DesiredUpgrading
+		suppressWatchdog(state)
+		ticket = JobTicket{JobID: job.ID, JobToken: rawBearer, StatusURL: publicJobPath(job.ID), Status: job.Status}
+		return nil
+	})
+	if err != nil {
+		if errors.As(err, &rejection) {
+			writeAPIError(response, rejection.status, rejection.code)
+		} else {
+			writeAPIError(response, http.StatusInternalServerError, "state_write_failed")
+		}
+		return
+	}
+	service.wakeJobRunner()
+	writeJSON(response, http.StatusAccepted, ticket)
+}
+
+func (service *Service) rotateAgentJobTicket(response http.ResponseWriter, request *http.Request, jobID, planHash string) {
+	var ticket JobTicket
+	var rejection *mutationRejection
+	err := service.store.Update(request.Context(), func(state *RuntimeState) error {
+		job, ok := state.Jobs[jobID]
+		if !ok {
+			return rejectMutation(http.StatusInternalServerError, "state_inconsistent")
+		}
+		if job.AgentPlanTokenHash != planHash {
+			return rejectMutation(http.StatusConflict, "idempotency_conflict")
+		}
+		return rotateAgentTicketInState(&ticket, state, job, service.now().UTC())
+	})
+	if err != nil {
+		if errors.As(err, &rejection) {
+			writeAPIError(response, rejection.status, rejection.code)
+		} else {
+			writeAPIError(response, http.StatusInternalServerError, "state_write_failed")
+		}
+		return
+	}
+	writeJSON(response, http.StatusAccepted, ticket)
+}
+
+func rotateAgentTicketInState(ticket *JobTicket, state *RuntimeState, job Job, now time.Time) error {
+	rawBearer, err := randomToken(32)
+	if err != nil {
+		return rejectMutation(http.StatusInternalServerError, "token_generation_failed")
+	}
+	job.BearerTokenHashes = append(job.BearerTokenHashes, tokenHash(rawBearer))
+	job.UpdatedAt = now
+	state.Jobs[job.ID] = job
+	*ticket = JobTicket{JobID: job.ID, JobToken: rawBearer, StatusURL: publicJobPath(job.ID), Status: job.Status}
+	return nil
+}
+
 func (service *Service) replayJobTicket(response http.ResponseWriter, request *http.Request) {
 	if !service.controlAuthorized(request) {
 		writeAPIError(response, http.StatusUnauthorized, "control_token_required")
@@ -376,6 +554,9 @@ func rotatePersistedJobTicket(state *RuntimeState, idempotencyKey, targetVersion
 	job, exists := state.Jobs[existingID]
 	if !exists {
 		return JobTicket{}, rejectMutation(http.StatusInternalServerError, "state_inconsistent")
+	}
+	if job.AgentRelease != nil {
+		return JobTicket{}, rejectMutation(http.StatusConflict, "idempotency_conflict")
 	}
 	if job.TargetVersion != targetVersion {
 		return JobTicket{}, rejectMutation(http.StatusConflict, "idempotency_conflict")
@@ -455,6 +636,9 @@ func publicJobView(job Job) publicJob {
 
 func publicJobOperations(job Job) []JobOperation {
 	operations := []JobOperation{}
+	if job.AgentRelease != nil {
+		return operations
+	}
 	if job.Status == JobFailed && !job.ServiceAvailable {
 		operations = append(operations, JobOperation{Kind: "restart"})
 	}

@@ -44,12 +44,10 @@ func FixedServices() []string {
 }
 
 type Config struct {
-	SchemaVersion    int            `json:"schema_version"`
-	StateDir         string         `json:"state_dir"`
-	SocketPath       string         `json:"socket_path"`
-	ControlTokenFile string         `json:"control_token_file"`
-	CaddyMode        CaddyMode      `json:"caddy_mode,omitempty"`
-	ComposeProject   ComposeProject `json:"compose_project,omitempty"`
+	SchemaVersion    int    `json:"schema_version"`
+	StateDir         string `json:"state_dir"`
+	SocketPath       string `json:"socket_path"`
+	ControlTokenFile string `json:"control_token_file"`
 }
 
 func LoadConfig(reader io.Reader) (Config, error) {
@@ -64,18 +62,6 @@ func LoadConfig(reader io.Reader) (Config, error) {
 	}
 	if config.SchemaVersion != SupportedConfigVersion {
 		return Config{}, fmt.Errorf("schema_version %d is not supported", config.SchemaVersion)
-	}
-	if config.CaddyMode == "" {
-		config.CaddyMode = CaddyModeCompose
-	}
-	if config.ComposeProject == "" {
-		config.ComposeProject = ComposeProjectStandard
-	}
-	if !config.ComposeProject.valid() {
-		return Config{}, fmt.Errorf("compose_project must be dirextalk-p2p or dirextalk-message-server")
-	}
-	if !config.CaddyMode.valid() {
-		return Config{}, fmt.Errorf("caddy_mode must be compose or systemd")
 	}
 	if !pathWithin(config.StateDir, "/var/lib/dirextalk-updater") {
 		return Config{}, fmt.Errorf("state_dir must be under /var/lib/dirextalk-updater")
@@ -106,6 +92,36 @@ func ensureJSONEOF(decoder *json.Decoder, subject string) error {
 		return fmt.Errorf("decode %s: %w", subject, err)
 	}
 	return nil
+}
+
+type strictJSONString struct {
+	Present bool
+	Value   string
+}
+
+func (value *strictJSONString) UnmarshalJSON(data []byte) error {
+	value.Present = true
+	if len(data) == 0 || data[0] != '"' {
+		return fmt.Errorf("value must be a JSON string")
+	}
+	return json.Unmarshal(data, &value.Value)
+}
+
+type strictJSONInt struct {
+	Present bool
+	Value   int
+}
+
+func (value *strictJSONInt) UnmarshalJSON(data []byte) error {
+	value.Present = true
+	if bytes.Equal(data, []byte("null")) {
+		return fmt.Errorf("value must be a JSON integer")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&value.Value); err != nil {
+		return fmt.Errorf("value must be a JSON integer")
+	}
+	return ensureJSONEOF(decoder, "integer")
 }
 
 type CommandKind string

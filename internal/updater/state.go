@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const RuntimeStateSchemaVersion = 6
+const RuntimeStateSchemaVersion = 7
 
 type DesiredState string
 
@@ -157,28 +157,30 @@ const (
 )
 
 type Job struct {
-	ID                string          `json:"id"`
-	Status            JobStatus       `json:"status"`
-	PlanTokenHash     string          `json:"plan_token_hash,omitempty"`
-	ManifestDigest    string          `json:"manifest_digest,omitempty"`
-	DirectRelease     *DirectRelease  `json:"direct_release,omitempty"`
-	BearerTokenHashes []string        `json:"bearer_token_hashes"`
-	IdempotencyKey    string          `json:"idempotency_key"`
-	CurrentVersion    string          `json:"current_version,omitempty"`
-	TargetVersion     string          `json:"target_version"`
-	CurrentStep       JobStep         `json:"current_step,omitempty"`
-	CompletedSteps    int             `json:"completed_steps,omitempty"`
-	TotalSteps        int             `json:"total_steps,omitempty"`
-	CurrentHop        int             `json:"current_hop,omitempty"`
-	TotalHops         int             `json:"total_hops,omitempty"`
-	ServiceAvailable  bool            `json:"service_available"`
-	LastSafeVersion   string          `json:"last_safe_version,omitempty"`
-	ErrorCode         string          `json:"error_code,omitempty"`
-	ErrorMessage      string          `json:"error_message,omitempty"`
-	RecoveryPoint     *BackupMetadata `json:"recovery_point,omitempty"`
-	RecoveryAttempts  int             `json:"recovery_attempts,omitempty"`
-	CreatedAt         time.Time       `json:"created_at"`
-	UpdatedAt         time.Time       `json:"updated_at"`
+	ID                 string          `json:"id"`
+	Status             JobStatus       `json:"status"`
+	PlanTokenHash      string          `json:"plan_token_hash,omitempty"`
+	ManifestDigest     string          `json:"manifest_digest,omitempty"`
+	DirectRelease      *DirectRelease  `json:"direct_release,omitempty"`
+	AgentRelease       *AgentRelease   `json:"agent_release,omitempty"`
+	AgentPlanTokenHash string          `json:"agent_plan_token_hash,omitempty"`
+	BearerTokenHashes  []string        `json:"bearer_token_hashes"`
+	IdempotencyKey     string          `json:"idempotency_key"`
+	CurrentVersion     string          `json:"current_version,omitempty"`
+	TargetVersion      string          `json:"target_version"`
+	CurrentStep        JobStep         `json:"current_step,omitempty"`
+	CompletedSteps     int             `json:"completed_steps,omitempty"`
+	TotalSteps         int             `json:"total_steps,omitempty"`
+	CurrentHop         int             `json:"current_hop,omitempty"`
+	TotalHops          int             `json:"total_hops,omitempty"`
+	ServiceAvailable   bool            `json:"service_available"`
+	LastSafeVersion    string          `json:"last_safe_version,omitempty"`
+	ErrorCode          string          `json:"error_code,omitempty"`
+	ErrorMessage       string          `json:"error_message,omitempty"`
+	RecoveryPoint      *BackupMetadata `json:"recovery_point,omitempty"`
+	RecoveryAttempts   int             `json:"recovery_attempts,omitempty"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
 type WatchdogStatus string
@@ -212,13 +214,14 @@ type WatchdogState struct {
 }
 
 type RuntimeState struct {
-	SchemaVersion int               `json:"schema_version"`
-	DesiredState  DesiredState      `json:"desired_state"`
-	Discovery     DiscoveryCache    `json:"discovery"`
-	Watchdog      WatchdogState     `json:"watchdog"`
-	Plans         map[string]Plan   `json:"plans,omitempty"`
-	Jobs          map[string]Job    `json:"jobs,omitempty"`
-	Idempotency   map[string]string `json:"idempotency,omitempty"`
+	SchemaVersion int                  `json:"schema_version"`
+	DesiredState  DesiredState         `json:"desired_state"`
+	Discovery     DiscoveryCache       `json:"discovery"`
+	Watchdog      WatchdogState        `json:"watchdog"`
+	Plans         map[string]Plan      `json:"plans,omitempty"`
+	AgentPlans    map[string]AgentPlan `json:"agent_plans,omitempty"`
+	Jobs          map[string]Job       `json:"jobs,omitempty"`
+	Idempotency   map[string]string    `json:"idempotency,omitempty"`
 }
 
 func NewRuntimeState() RuntimeState {
@@ -228,6 +231,7 @@ func NewRuntimeState() RuntimeState {
 		Discovery:     DiscoveryCache{Status: DiscoveryUnknown},
 		Watchdog:      WatchdogState{Status: WatchdogUnknown},
 		Plans:         map[string]Plan{},
+		AgentPlans:    map[string]AgentPlan{},
 		Jobs:          map[string]Job{},
 		Idempotency:   map[string]string{},
 	}
@@ -264,6 +268,9 @@ func (state *RuntimeState) normalizeAndValidate() error {
 	}
 	if state.Plans == nil {
 		state.Plans = map[string]Plan{}
+	}
+	if state.AgentPlans == nil {
+		state.AgentPlans = map[string]AgentPlan{}
 	}
 	if state.Jobs == nil {
 		state.Jobs = map[string]Job{}
@@ -324,6 +331,14 @@ func (state *RuntimeState) normalizeAndValidate() error {
 			return fmt.Errorf("plan expiry is required")
 		}
 	}
+	for planHash, plan := range state.AgentPlans {
+		if !storedTokenHashValid(planHash) {
+			return fmt.Errorf("Agent plan token hash is invalid")
+		}
+		if err := plan.Validate(); err != nil {
+			return fmt.Errorf("Agent plan is invalid: %w", err)
+		}
+	}
 	for jobID, job := range state.Jobs {
 		if job.ID == "" || job.ID != jobID {
 			return fmt.Errorf("job id is invalid")
@@ -331,11 +346,22 @@ func (state *RuntimeState) normalizeAndValidate() error {
 		if !job.Status.valid() {
 			return fmt.Errorf("job %s status %q is invalid", jobID, job.Status)
 		}
-		if job.DirectRelease != nil {
+		if job.AgentRelease != nil {
+			if job.DirectRelease != nil || job.PlanTokenHash != "" || job.ManifestDigest != "" || !storedTokenHashValid(job.AgentPlanTokenHash) {
+				return fmt.Errorf("job %s Agent release boundary is invalid", jobID)
+			}
+			plan, ok := state.AgentPlans[job.AgentPlanTokenHash]
+			if !ok || plan.Release != *job.AgentRelease || plan.CurrentVersion != job.CurrentVersion && job.Status != JobSucceeded {
+				return fmt.Errorf("job %s Agent plan does not match", jobID)
+			}
+			if job.TargetVersion != job.AgentRelease.Version || job.TotalHops != 1 || job.CurrentHop < 0 || job.CurrentHop > 1 || job.RecoveryPoint != nil {
+				return fmt.Errorf("job %s Agent release progress is invalid", jobID)
+			}
+		} else if job.DirectRelease != nil {
 			if err := job.DirectRelease.Validate(); err != nil {
 				return fmt.Errorf("job %s direct release is invalid: %w", jobID, err)
 			}
-			if job.PlanTokenHash != "" || job.ManifestDigest != "" {
+			if job.PlanTokenHash != "" || job.AgentPlanTokenHash != "" || job.ManifestDigest != "" {
 				return fmt.Errorf("job %s direct release must not reference a plan", jobID)
 			}
 			if job.TargetVersion != job.DirectRelease.Version || job.TotalHops != 1 || job.CurrentHop < 0 || job.CurrentHop > 1 {
@@ -347,6 +373,9 @@ func (state *RuntimeState) normalizeAndValidate() error {
 				return fmt.Errorf("job %s direct release versions are invalid", jobID)
 			}
 		} else {
+			if job.AgentPlanTokenHash != "" {
+				return fmt.Errorf("job %s legacy release must not reference an Agent plan", jobID)
+			}
 			if _, ok := state.Plans[job.PlanTokenHash]; !ok {
 				return fmt.Errorf("job %s references an unknown plan", jobID)
 			}

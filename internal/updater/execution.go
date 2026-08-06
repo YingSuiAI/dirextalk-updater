@@ -126,9 +126,14 @@ type DirectUpgradeRuntime interface {
 }
 
 type JobEngine struct {
-	store   *StateStore
-	runtime UpgradeRuntime
-	now     func() time.Time
+	store        *StateStore
+	runtime      UpgradeRuntime
+	agentRuntime AgentJobRuntime
+	now          func() time.Time
+}
+
+func (engine *JobEngine) SetAgentRuntime(runtime AgentJobRuntime) {
+	engine.agentRuntime = runtime
 }
 
 func NewJobEngine(store *StateStore, runtime UpgradeRuntime) *JobEngine {
@@ -138,13 +143,16 @@ func NewJobEngine(store *StateStore, runtime UpgradeRuntime) *JobEngine {
 // RunActive advances the single persisted active job. Every external mutation
 // has a durable checkpoint that makes replay after process restart idempotent.
 func (engine *JobEngine) RunActive(ctx context.Context) error {
-	if engine == nil || engine.store == nil || engine.runtime == nil {
+	if engine == nil || engine.store == nil || (engine.runtime == nil && engine.agentRuntime == nil) {
 		return fmt.Errorf("job engine is not configured")
 	}
 	for {
 		job, plan, found, err := engine.activeJob(ctx)
 		if err != nil || !found {
 			return err
+		}
+		if job.AgentRelease != nil {
+			return engine.runAgentActive(ctx, job)
 		}
 		if job.DirectRelease != nil {
 			return engine.runDirectActive(ctx, job)
@@ -294,6 +302,88 @@ func (engine *JobEngine) RunActive(ctx context.Context) error {
 			return fmt.Errorf("active job %s has unsupported status %q", job.ID, job.Status)
 		}
 	}
+}
+
+func (engine *JobEngine) runAgentActive(ctx context.Context, job Job) error {
+	if engine.agentRuntime == nil || job.AgentRelease == nil {
+		return fmt.Errorf("job engine Agent runtime is not configured")
+	}
+	target := *job.AgentRelease
+	if err := target.Validate(); err != nil {
+		return err
+	}
+	if job.Status == JobQueued {
+		if err := engine.updateJob(ctx, job.ID, func(job *Job, _ *RuntimeState) {
+			job.Status = JobValidating
+			job.CurrentStep = JobStepValidate
+		}); err != nil {
+			return err
+		}
+		job.Status = JobValidating
+	}
+	if job.Status != JobValidating && job.Status != JobPulling && job.Status != JobStopping && job.Status != JobMigrating && job.Status != JobStarting && job.Status != JobHealthCheck {
+		return fmt.Errorf("active Agent job %s has unsupported status %q", job.ID, job.Status)
+	}
+	if err := engine.updateJob(ctx, job.ID, func(job *Job, _ *RuntimeState) {
+		job.Status = JobPulling
+		job.CurrentStep = JobStepPulling
+		job.CompletedSteps = 2
+		job.ServiceAvailable = true
+	}); err != nil {
+		return err
+	}
+	result, updateErr := engine.agentRuntime.Update(ctx, target)
+	observed, statusErr := engine.agentRuntime.Inspect(ctx)
+	if statusErr == nil && observed.CurrentVersion == target.Version {
+		return engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+			job.Status = JobSucceeded
+			job.CurrentStep = JobStepComplete
+			job.CurrentVersion = target.Version
+			job.LastSafeVersion = target.Version
+			job.CurrentHop = 1
+			job.CompletedSteps = executionTotalSteps
+			job.ServiceAvailable = true
+			job.ErrorCode = ""
+			job.ErrorMessage = ""
+			state.DesiredState = DesiredRunning
+		})
+	}
+	if result == AgentUpdateNegative {
+		persistErr := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+			job.Status = JobFailed
+			job.CurrentStep = JobStepComplete
+			job.CompletedSteps = 0
+			job.ServiceAvailable = statusErr == nil && observed.CurrentVersion == job.CurrentVersion
+			job.ErrorCode = "agent_update_rejected"
+			job.ErrorMessage = "The Agent release change was rejected before a new version was activated."
+			state.DesiredState = DesiredRunning
+		})
+		return errors.Join(fmt.Errorf("Agent update rejected"), persistErr)
+	}
+	if updateErr == nil {
+		updateErr = fmt.Errorf("Agent adapter result did not match the observed runtime")
+	}
+	if statusErr == nil && observed.CurrentVersion == job.CurrentVersion {
+		persistErr := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+			job.Status = JobRolledBack
+			job.CurrentStep = JobStepComplete
+			job.CompletedSteps = 0
+			job.ServiceAvailable = true
+			job.ErrorCode = "agent_update_failed"
+			job.ErrorMessage = "The Agent release failed and the previous immutable image was restored."
+			state.DesiredState = DesiredRunning
+		})
+		return errors.Join(fmt.Errorf("Agent update failed and rolled back: %w", updateErr), persistErr)
+	}
+	persistErr := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+		job.Status = JobFailed
+		job.CurrentStep = JobStepComplete
+		job.ServiceAvailable = false
+		job.ErrorCode = "agent_recovery_unverified"
+		job.ErrorMessage = "The Agent update failed and the receipt-bound runtime could not be verified."
+		state.DesiredState = DesiredMaintenance
+	})
+	return errors.Join(fmt.Errorf("Agent update runtime is unverified: %w", updateErr), statusErr, persistErr)
 }
 
 func (engine *JobEngine) runDirectActive(ctx context.Context, initial Job) error {
@@ -641,6 +731,9 @@ func (engine *JobEngine) activeJob(ctx context.Context) (Job, Plan, bool, error)
 	}
 	if active == nil {
 		return Job{}, Plan{}, false, nil
+	}
+	if active.AgentRelease != nil {
+		return *active, Plan{}, true, nil
 	}
 	if active.DirectRelease != nil {
 		return *active, Plan{}, true, nil

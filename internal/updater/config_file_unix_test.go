@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-const validConfigFileJSON = `{"schema_version":1,"state_dir":"/var/lib/dirextalk-updater","socket_path":"/run/dirextalk-updater/http.sock","control_token_file":"/etc/dirextalk-updater/control-token","caddy_mode":"systemd"}`
+const validConfigFileJSON = `{"schema_version":1,"state_dir":"/var/lib/dirextalk-updater","socket_path":"/run/dirextalk-updater/http.sock","control_token_file":"/etc/dirextalk-updater/control-token"}`
 
 func TestLoadConfigFileRequiresRootOwnedPrivateRegularFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
@@ -32,7 +32,7 @@ func TestLoadConfigFileRequiresRootOwnedPrivateRegularFile(t *testing.T) {
 		}
 		return
 	}
-	if err != nil || config.CaddyMode != CaddyModeSystemd {
+	if err != nil || config.SchemaVersion != SupportedConfigVersion {
 		t.Fatalf("root-owned private config rejected: config=%#v err=%v", config, err)
 	}
 }

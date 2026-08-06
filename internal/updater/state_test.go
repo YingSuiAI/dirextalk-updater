@@ -190,7 +190,7 @@ func TestStateStoreMigratesSchemaOneQueuedJobCurrentVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load schema one state: %v", err)
 	}
-	if migrated.SchemaVersion != RuntimeStateSchemaVersion || RuntimeStateSchemaVersion != 6 {
+	if migrated.SchemaVersion != RuntimeStateSchemaVersion || RuntimeStateSchemaVersion != 7 {
 		t.Fatalf("state schema was not upgraded: %d", migrated.SchemaVersion)
 	}
 	if migrated.Watchdog.Status != WatchdogUnknown {

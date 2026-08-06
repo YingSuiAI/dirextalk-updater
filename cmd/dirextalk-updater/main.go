@@ -34,10 +34,6 @@ func main() {
 		err = runServer(*configPath)
 	case "version":
 		err = writeVersion()
-	case "pin-initial-latest":
-		if err = updater.CheckSupportedHost(); err == nil {
-			err = pinInitialLatest(*configPath)
-		}
 	default:
 		err = fmt.Errorf("unknown command %q", command)
 	}
@@ -45,30 +41,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "dirextalk-updater:", err)
 		os.Exit(1)
 	}
-}
-
-type initialLatestPinner interface {
-	PinInitialLatest(context.Context) error
-}
-
-type initialLatestRuntimeFactory func(updater.CaddyMode, updater.ComposeProject) (initialLatestPinner, error)
-
-func pinInitialLatest(configPath string) error {
-	config, err := updater.LoadConfigFile(configPath)
-	if err != nil {
-		return err
-	}
-	return pinInitialLatestWithConfig(context.Background(), config, func(mode updater.CaddyMode, project updater.ComposeProject) (initialLatestPinner, error) {
-		return updater.NewComposeRuntime(mode, project)
-	})
-}
-
-func pinInitialLatestWithConfig(ctx context.Context, config updater.Config, factory initialLatestRuntimeFactory) error {
-	runtime, err := factory(config.CaddyMode, config.ComposeProject)
-	if err != nil {
-		return err
-	}
-	return runtime.PinInitialLatest(ctx)
 }
 
 func writeVersion() error {
@@ -83,23 +55,20 @@ func runServer(configPath string) error {
 		return err
 	}
 	store := updater.NewStateStore(filepath.Join(config.StateDir, "runtime.json"))
-	runtime, err := updater.NewComposeRuntime(config.CaddyMode, config.ComposeProject)
-	if err != nil {
-		return err
-	}
-	if err := runtime.Recover(context.Background()); err != nil {
-		return fmt.Errorf("recover updater backup state: %w", err)
-	}
-	engine := updater.NewJobEngine(store, runtime)
+	splitRuntime := updater.NewSplitAgentRuntime()
+	engine := updater.NewJobEngine(store, nil)
+	engine.SetAgentRuntime(splitRuntime)
 	hostGate := updater.NewHostOperationGate()
-	watchdog := updater.NewWatchdog(store, runtime, hostGate)
+	watchdog := updater.NewWatchdog(store, splitRuntime, hostGate)
 	watchdog.SetLogger(log.Printf)
+	options := []updater.ServiceOption{
+		updater.WithJobEngine(engine), updater.WithHostOperationGate(hostGate),
+	}
+	options = append(options, updater.WithAgentJobRuntime(splitRuntime))
 	service, err := updater.NewService(
 		store,
 		controlToken,
-		updater.WithDirectJobRuntime(runtime),
-		updater.WithJobEngine(engine),
-		updater.WithHostOperationGate(hostGate),
+		options...,
 	)
 	if err != nil {
 		return err
