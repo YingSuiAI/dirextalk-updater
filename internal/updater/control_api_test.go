@@ -230,7 +230,7 @@ func TestDirectJobRejectsDowngradeOrNoop(t *testing.T) {
 	}
 }
 
-func TestPublicRestartRemainsButRollbackIsNotExposed(t *testing.T) {
+func TestDirectJobExposesNoLegacyRecoveryOperations(t *testing.T) {
 	service, store := newTestService(t)
 	created := postJSON(t, service.Handler(), controlJobsPath, directJobRequest("v1.0.3", "6e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
 	var ticket JobTicket
@@ -253,8 +253,17 @@ func TestPublicRestartRemainsButRollbackIsNotExposed(t *testing.T) {
 		t.Fatalf("manual rollback remains public: %d %s", rollback.Code, rollback.Body.String())
 	}
 	restart := postJSON(t, service.Handler(), publicJobPath(ticket.JobID)+"/restart", `{}`, "", ticket.JobToken)
-	if restart.Code != http.StatusAccepted {
-		t.Fatalf("restart was not available: %d %s", restart.Code, restart.Body.String())
+	if restart.Code != http.StatusConflict || !strings.Contains(restart.Body.String(), "operation_not_available") {
+		t.Fatalf("direct restart remained available: %d %s", restart.Code, restart.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodGet, publicJobPath(ticket.JobID), nil)
+	request.Header.Set("Authorization", "Bearer "+ticket.JobToken)
+	view := httptest.NewRecorder()
+	service.Handler().ServeHTTP(view, request)
+	var jobView publicJob
+	decodeResponse(t, view, &jobView)
+	if len(jobView.Operations) != 0 {
+		t.Fatalf("direct job exposed legacy operations: %#v", jobView.Operations)
 	}
 }
 

@@ -112,6 +112,36 @@ func TestSplitAgentUpdateMapsWrapperExitContract(t *testing.T) {
 	}
 }
 
+func TestExecAgentHostCommandRunnerKillsWrapperProcessGroupOnCancellation(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	marker := filepath.Join(dir, "orphan-ran")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := (execAgentHostCommandRunner{}).Run(ctx, "sh", "-c", `(sleep 0.2; printf x >"$2") & printf r >"$1"; wait`, "sh", ready, marker)
+		done <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wrapper process group did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled wrapper error = %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wrapper child survived process-group cancellation: %v", err)
+	}
+}
+
 func TestAgentControlRequestsRejectNullPartialAndInfrastructureFields(t *testing.T) {
 	runtime := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.0", ServerVersion: "v1.2.0"}}
 	service, err := NewService(NewStateStore(filepath.Join(t.TempDir(), "state.json")), testControlToken, WithAgentJobRuntime(runtime))

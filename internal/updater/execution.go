@@ -116,24 +116,20 @@ type UpgradeRuntime interface {
 	RestartCurrent(context.Context, Job) error
 }
 
-// DirectUpgradeRuntime executes the single-hop, centrally selected release
-// path. It intentionally has no release-index or GitHub input.
-type DirectUpgradeRuntime interface {
-	UpgradeRuntime
-	PrepareDirectBackup(context.Context, Job, DirectRelease, func(JobStatus) error) (BackupMetadata, error)
-	ActivateDirectTarget(context.Context, DirectRelease, func(JobStatus) error) error
-	CheckDirectTarget(context.Context, DirectRelease) error
-}
-
 type JobEngine struct {
-	store        *StateStore
-	runtime      UpgradeRuntime
-	agentRuntime AgentJobRuntime
-	now          func() time.Time
+	store         *StateStore
+	runtime       UpgradeRuntime
+	agentRuntime  AgentJobRuntime
+	directRuntime DirectUpdateJobRuntime
+	now           func() time.Time
 }
 
 func (engine *JobEngine) SetAgentRuntime(runtime AgentJobRuntime) {
 	engine.agentRuntime = runtime
+}
+
+func (engine *JobEngine) SetDirectRuntime(runtime DirectUpdateJobRuntime) {
+	engine.directRuntime = runtime
 }
 
 func NewJobEngine(store *StateStore, runtime UpgradeRuntime) *JobEngine {
@@ -143,7 +139,7 @@ func NewJobEngine(store *StateStore, runtime UpgradeRuntime) *JobEngine {
 // RunActive advances the single persisted active job. Every external mutation
 // has a durable checkpoint that makes replay after process restart idempotent.
 func (engine *JobEngine) RunActive(ctx context.Context) error {
-	if engine == nil || engine.store == nil || (engine.runtime == nil && engine.agentRuntime == nil) {
+	if engine == nil || engine.store == nil || (engine.runtime == nil && engine.agentRuntime == nil && engine.directRuntime == nil) {
 		return fmt.Errorf("job engine is not configured")
 	}
 	for {
@@ -156,6 +152,17 @@ func (engine *JobEngine) RunActive(ctx context.Context) error {
 		}
 		if job.DirectRelease != nil {
 			return engine.runDirectActive(ctx, job)
+		}
+		if engine.runtime == nil {
+			persistErr := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+				job.Status = JobFailed
+				job.CurrentStep = JobStepComplete
+				job.ServiceAvailable = false
+				job.ErrorCode = "legacy_job_unsupported"
+				job.ErrorMessage = "The persisted legacy release job is unsupported by the receipt-bound runtime."
+				state.DesiredState = DesiredMaintenance
+			})
+			return errors.Join(fmt.Errorf("persisted legacy release job is unsupported"), persistErr)
 		}
 		if job.Status == JobQueued {
 			if err := engine.updateJob(ctx, job.ID, func(job *Job, _ *RuntimeState) {
@@ -387,122 +394,92 @@ func (engine *JobEngine) runAgentActive(ctx context.Context, job Job) error {
 }
 
 func (engine *JobEngine) runDirectActive(ctx context.Context, initial Job) error {
-	runtime, ok := engine.runtime.(DirectUpgradeRuntime)
-	if !ok {
-		return fmt.Errorf("job engine runtime does not support direct upgrades")
+	if engine.directRuntime == nil {
+		return fmt.Errorf("job engine receipt-bound direct runtime is not configured")
 	}
-	job := initial
-	for {
-		if job.DirectRelease == nil {
-			return fmt.Errorf("direct job %s has no direct target", job.ID)
-		}
-		target := *job.DirectRelease
-		if err := target.Validate(); err != nil {
-			return fmt.Errorf("direct job %s target is invalid: %w", job.ID, err)
-		}
-		if job.Status == JobQueued {
-			if err := engine.updateJob(ctx, job.ID, func(job *Job, _ *RuntimeState) {
-				job.Status = JobValidating
-				job.CurrentStep = JobStepValidate
-			}); err != nil {
-				return err
-			}
+	return engine.runReceiptBoundDirectActive(ctx, initial)
+}
+
+func (engine *JobEngine) runReceiptBoundDirectActive(ctx context.Context, job Job) error {
+	if job.DirectRelease == nil {
+		return fmt.Errorf("direct job %s has no direct target", job.ID)
+	}
+	target := *job.DirectRelease
+	if err := target.Validate(); err != nil {
+		return err
+	}
+	if job.Status == JobQueued {
+		if err := engine.updateJob(ctx, job.ID, func(job *Job, _ *RuntimeState) {
 			job.Status = JobValidating
 			job.CurrentStep = JobStepValidate
-			continue
+		}); err != nil {
+			return err
 		}
-		if job.Status == JobRollingBack {
-			return engine.resumeRollback(ctx, job)
-		}
-		if job.Status == JobRestarting {
-			return engine.resumeRestart(ctx, job)
-		}
-
-		switch job.Status {
-		case JobValidating, JobBackingUp:
-			recovery, prepareErr := runtime.PrepareDirectBackup(ctx, job, target, engine.progress(ctx, job.ID))
-			if prepareErr != nil {
-				if err := engine.finishBeforeMutationFailure(ctx, job.ID, "backup_failed", errorServiceAvailable(prepareErr)); err != nil {
-					return errors.Join(prepareErr, err)
-				}
-				return fmt.Errorf("prepare direct recovery point: %w", prepareErr)
-			}
-			if err := validateBackupMetadataShape(recovery); err != nil {
-				validationErr := fmt.Errorf("prepared direct recovery point is invalid: %w", err)
-				if persistErr := engine.finishBeforeMutationFailure(ctx, job.ID, "backup_invalid", true); persistErr != nil {
-					return errors.Join(validationErr, persistErr)
-				}
-				return validationErr
-			}
-			if recovery.JobID != job.ID || recovery.Version != job.CurrentVersion {
-				validationErr := fmt.Errorf("prepared direct recovery point does not match job")
-				if persistErr := engine.finishBeforeMutationFailure(ctx, job.ID, "backup_invalid", true); persistErr != nil {
-					return errors.Join(validationErr, persistErr)
-				}
-				return validationErr
-			}
-			if err := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
-				for priorID, prior := range state.Jobs {
-					if priorID != job.ID && !prior.Status.active() && prior.RecoveryPoint != nil {
-						prior.RecoveryPoint = nil
-						state.Jobs[priorID] = prior
-					}
-				}
-				job.RecoveryPoint = &recovery
-				job.Status = JobPulling
-				job.CompletedSteps = 2
-				job.ServiceAvailable = true
-				job.CurrentStep = JobStepPulling
-			}); err != nil {
-				return err
-			}
-			job.RecoveryPoint = &recovery
-			job.Status = JobPulling
-			job.CompletedSteps = 2
-			job.ServiceAvailable = true
-			job.CurrentStep = JobStepPulling
-			fallthrough
-		case JobPulling, JobStopping, JobMigrating, JobStarting:
-			if activateErr := runtime.ActivateDirectTarget(ctx, target, engine.progress(ctx, job.ID)); activateErr != nil {
-				if !errorMutationStarted(activateErr) {
-					persistErr := engine.finishBeforeMutationFailure(ctx, job.ID, "target_activation_failed", errorServiceAvailable(activateErr))
-					return errors.Join(fmt.Errorf("activate direct target before host mutation: %w", activateErr), persistErr)
-				}
-				return engine.beginAndRunRollback(ctx, job, "target_activation_failed", activateErr)
-			}
-			if err := engine.updateJob(ctx, job.ID, func(job *Job, _ *RuntimeState) {
-				job.Status = JobHealthCheck
-				job.CompletedSteps = 6
-				job.ServiceAvailable = false
-				job.CurrentStep = JobStepCheckTarget
-			}); err != nil {
-				return err
-			}
-			job.Status = JobHealthCheck
-			job.CompletedSteps = 6
-			job.ServiceAvailable = false
-			job.CurrentStep = JobStepCheckTarget
-			fallthrough
-		case JobHealthCheck:
-			if healthErr := runtime.CheckDirectTarget(ctx, target); healthErr != nil {
-				return engine.beginAndRunRollback(ctx, job, "target_health_failed", healthErr)
-			}
-			return engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
-				job.CurrentVersion = target.Version
-				job.CurrentHop = 1
-				job.CompletedSteps = executionTotalSteps
-				job.ServiceAvailable = true
-				job.LastSafeVersion = target.Version
-				job.ErrorCode = ""
-				job.ErrorMessage = ""
-				job.Status = JobSucceeded
-				job.CurrentStep = JobStepComplete
-				state.DesiredState = DesiredRunning
-			})
-		default:
-			return fmt.Errorf("active direct job %s has unsupported status %q", job.ID, job.Status)
-		}
+		job.Status = JobValidating
 	}
+	if job.Status != JobValidating && job.Status != JobPulling && job.Status != JobStopping && job.Status != JobMigrating && job.Status != JobStarting && job.Status != JobHealthCheck {
+		return fmt.Errorf("active direct job %s has unsupported status %q", job.ID, job.Status)
+	}
+	if err := engine.updateJob(ctx, job.ID, func(job *Job, _ *RuntimeState) {
+		job.Status = JobPulling
+		job.CurrentStep = JobStepPulling
+		job.CompletedSteps = 2
+		job.ServiceAvailable = true
+	}); err != nil {
+		return err
+	}
+	result, updateErr := engine.directRuntime.UpdateDirect(ctx, target)
+	observed, statusErr := engine.directRuntime.CurrentVersion(ctx)
+	if statusErr == nil && observed == target.Version {
+		return engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+			job.Status = JobSucceeded
+			job.CurrentStep = JobStepComplete
+			job.CurrentVersion = target.Version
+			job.LastSafeVersion = target.Version
+			job.CurrentHop = 1
+			job.CompletedSteps = executionTotalSteps
+			job.ServiceAvailable = true
+			job.ErrorCode = ""
+			job.ErrorMessage = ""
+			state.DesiredState = DesiredRunning
+		})
+	}
+	if result == DirectUpdateNegative && statusErr == nil && observed == job.CurrentVersion {
+		persistErr := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+			job.Status = JobFailed
+			job.CurrentStep = JobStepComplete
+			job.CompletedSteps = 0
+			job.ServiceAvailable = true
+			job.ErrorCode = "server_update_rejected"
+			job.ErrorMessage = "The server release change was rejected before a new version was activated."
+			state.DesiredState = DesiredRunning
+		})
+		return errors.Join(fmt.Errorf("server update rejected"), persistErr)
+	}
+	if updateErr == nil {
+		updateErr = fmt.Errorf("server adapter result did not match the observed runtime")
+	}
+	if statusErr == nil && observed == job.CurrentVersion {
+		persistErr := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+			job.Status = JobFailed
+			job.CurrentStep = JobStepComplete
+			job.CompletedSteps = 0
+			job.ServiceAvailable = true
+			job.ErrorCode = "server_update_failed"
+			job.ErrorMessage = "The server update failed, but the prior receipt-bound runtime remains available."
+			state.DesiredState = DesiredRunning
+		})
+		return errors.Join(fmt.Errorf("server update failed while prior runtime remains available: %w", updateErr), persistErr)
+	}
+	persistErr := engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+		job.Status = JobFailed
+		job.CurrentStep = JobStepComplete
+		job.ServiceAvailable = false
+		job.ErrorCode = "server_recovery_unverified"
+		job.ErrorMessage = "The server update failed and the receipt-bound runtime could not be verified."
+		state.DesiredState = DesiredMaintenance
+	})
+	return errors.Join(fmt.Errorf("server update runtime is unverified: %w", updateErr), statusErr, persistErr)
 }
 
 func digestAllowed(observed string, allowed []string) bool {
@@ -736,6 +713,9 @@ func (engine *JobEngine) activeJob(ctx context.Context) (Job, Plan, bool, error)
 		return *active, Plan{}, true, nil
 	}
 	if active.DirectRelease != nil {
+		return *active, Plan{}, true, nil
+	}
+	if engine.runtime == nil {
 		return *active, Plan{}, true, nil
 	}
 	plan, ok := state.Plans[active.PlanTokenHash]

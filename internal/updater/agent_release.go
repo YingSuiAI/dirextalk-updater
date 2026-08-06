@@ -19,6 +19,7 @@ import (
 const (
 	fixedSplitAgentOutputDir   = "/var/dirextalk-message-server/split"
 	fixedSplitAgentUpdatePath  = "/var/dirextalk-message-server/deploy/split-agent/scripts/update-agent-local.sh"
+	fixedSplitDirectUpdatePath = "/var/dirextalk-message-server/deploy/split-agent/scripts/update-message-server-local.sh"
 	fixedSplitAgentRestartPath = "/var/dirextalk-message-server/deploy/split-agent/scripts/restart-agent-local.sh"
 	agentPlanLifetime          = 15 * time.Minute
 	maxUnreferencedAgentPlans  = 64
@@ -145,26 +146,117 @@ type agentHostCommandRunner interface {
 type execAgentHostCommandRunner struct{}
 
 func (execAgentHostCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, name, args...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	command := exec.Command(name, args...)
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var output bytes.Buffer
-	command.Stdout = &limitedWriter{writer: &output, remaining: 32 * 1024}
-	command.Stderr = &limitedWriter{writer: &output, remaining: 32 * 1024}
-	err := command.Run()
-	return output.Bytes(), err
+	outputWriter := &limitedWriter{writer: &output, remaining: 32 * 1024}
+	command.Stdout = outputWriter
+	command.Stderr = outputWriter
+	if err := command.Start(); err != nil {
+		return output.Bytes(), err
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	select {
+	case err := <-done:
+		return output.Bytes(), err
+	case <-ctx.Done():
+		select {
+		case err := <-done:
+			return output.Bytes(), err
+		default:
+		}
+		killErr := syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		waitErr := <-done
+		if errors.Is(killErr, syscall.ESRCH) {
+			killErr = nil
+		}
+		return output.Bytes(), errors.Join(ctx.Err(), killErr, waitErr)
+	}
 }
 
 type SplitAgentRuntime struct {
 	outputDir          string
 	updatePath         string
+	directUpdatePath   string
 	runner             agentHostCommandRunner
 	validateExecutable func(string) error
 }
 
 func NewSplitAgentRuntime() *SplitAgentRuntime {
 	return &SplitAgentRuntime{
-		outputDir: fixedSplitAgentOutputDir, updatePath: fixedSplitAgentUpdatePath,
+		outputDir: fixedSplitAgentOutputDir, updatePath: fixedSplitAgentUpdatePath, directUpdatePath: fixedSplitDirectUpdatePath,
 		runner: execAgentHostCommandRunner{}, validateExecutable: validateRootExecutable,
 	}
+}
+
+type DirectUpdateResult string
+
+const (
+	DirectUpdateSucceeded DirectUpdateResult = "succeeded"
+	DirectUpdateNegative  DirectUpdateResult = "negative"
+	DirectUpdateFailed    DirectUpdateResult = "failed"
+)
+
+type DirectUpdateJobRuntime interface {
+	DirectJobRuntime
+	UpdateDirect(context.Context, DirectRelease) (DirectUpdateResult, error)
+}
+
+// CurrentVersion exposes the message-server version from the same immutable,
+// receipt-bound runtime used for Agent inspection. It never trusts a caller,
+// Compose discovery, or a mutable image tag.
+func (runtime *SplitAgentRuntime) CurrentVersion(ctx context.Context) (string, error) {
+	if runtime == nil || runtime.runner == nil {
+		return "", fmt.Errorf("direct runtime is not configured")
+	}
+	env, receipt, err := runtime.readProtectedControlFiles()
+	if err != nil {
+		return "", err
+	}
+	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE_IMMUTABLE")
+	if err != nil || !isImmutableMessageServerRef(messageRef) {
+		return "", fmt.Errorf("protected message-server image reference is invalid")
+	}
+	messageID, _, err := receiptServiceIDs(receipt)
+	if err != nil {
+		return "", err
+	}
+	return runtime.inspectMessageServer(ctx, messageID, messageRef)
+}
+
+func (runtime *SplitAgentRuntime) UpdateDirect(ctx context.Context, release DirectRelease) (DirectUpdateResult, error) {
+	if runtime == nil || runtime.runner == nil || runtime.validateExecutable == nil {
+		return DirectUpdateFailed, fmt.Errorf("direct runtime is not configured")
+	}
+	if err := release.Validate(); err != nil {
+		return DirectUpdateFailed, err
+	}
+	if release.ImageDigest != "" {
+		return DirectUpdateFailed, fmt.Errorf("receipt-bound direct update accepts only a target version")
+	}
+	if err := runtime.validateExecutable(runtime.directUpdatePath); err != nil {
+		return DirectUpdateFailed, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+	defer cancel()
+	_, err := runtime.runner.Run(ctx, runtime.directUpdatePath, runtime.outputDir, release.Version)
+	if err == nil {
+		return DirectUpdateSucceeded, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		switch exitErr.ExitCode() {
+		case 3:
+			return DirectUpdateNegative, nil
+		case 1:
+			return DirectUpdateFailed, err
+		}
+	}
+	return DirectUpdateFailed, err
 }
 
 func (runtime *SplitAgentRuntime) Inspect(ctx context.Context) (AgentRuntimeStatus, error) {
@@ -187,7 +279,11 @@ func (runtime *SplitAgentRuntime) Inspect(ctx context.Context) (AgentRuntimeStat
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
-	serverVersion, err := runtime.inspectMessageServer(ctx, messageID)
+	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE_IMMUTABLE")
+	if err != nil || !isImmutableMessageServerRef(messageRef) {
+		return AgentRuntimeStatus{}, fmt.Errorf("protected message-server image reference is invalid")
+	}
+	serverVersion, err := runtime.inspectMessageServer(ctx, messageID, messageRef)
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
@@ -381,16 +477,16 @@ func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, im
 	return runtime.inspectImageVersion(ctx, imageID)
 }
 
-func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id string) (string, error) {
-	output, err := runtime.runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}|{{.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", id)
+func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id, imageRef string) (string, error) {
+	output, err := runtime.runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}|{{.Config.Image}}|{{.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", id)
 	if err != nil {
 		return "", fmt.Errorf("inspect receipt-bound message-server: %w", err)
 	}
 	parts := strings.Split(strings.TrimSpace(string(output)), "|")
-	if len(parts) != 4 || parts[0] != id || parts[2] != "running" || parts[3] != "healthy" {
-		return "", fmt.Errorf("receipt-bound message-server is not healthy")
+	if len(parts) != 5 || parts[0] != id || parts[1] != imageRef || parts[3] != "running" || parts[4] != "healthy" {
+		return "", fmt.Errorf("receipt-bound message-server is not healthy on the protected image")
 	}
-	return runtime.inspectImageVersion(ctx, parts[1])
+	return runtime.inspectImageVersion(ctx, parts[2])
 }
 
 func (runtime *SplitAgentRuntime) inspectImageVersion(ctx context.Context, imageID string) (string, error) {
@@ -412,6 +508,20 @@ func sha256Hex(data []byte) string {
 
 func isImmutableAgentRef(value string) bool {
 	prefix := "dirextalk/agent@sha256:"
+	value = strings.TrimPrefix(value, "docker.io/")
+	if !strings.HasPrefix(value, prefix) || len(value) != len(prefix)+64 {
+		return false
+	}
+	for _, character := range strings.TrimPrefix(value, prefix) {
+		if !strings.ContainsRune("0123456789abcdef", character) {
+			return false
+		}
+	}
+	return true
+}
+
+func isImmutableMessageServerRef(value string) bool {
+	prefix := "dirextalk/message-server@sha256:"
 	value = strings.TrimPrefix(value, "docker.io/")
 	if !strings.HasPrefix(value, prefix) || len(value) != len(prefix)+64 {
 		return false

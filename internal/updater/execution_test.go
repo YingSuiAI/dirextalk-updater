@@ -461,12 +461,11 @@ func TestJobEngineCompletesPersistedRestartOperation(t *testing.T) {
 func TestJobEngineCompletesSingleHopDirectTargetWithoutPlan(t *testing.T) {
 	t.Parallel()
 	store, jobID := seedQueuedDirectExecutionJob(t)
-	runtime := &fakeUpgradeRuntime{}
-	if err := NewJobEngine(store, runtime).RunActive(context.Background()); err != nil {
+	runtime := &receiptDirectRuntime{current: "v1.0.0", result: DirectUpdateSucceeded}
+	engine := NewJobEngine(store, nil)
+	engine.SetDirectRuntime(runtime)
+	if err := engine.RunActive(context.Background()); err != nil {
 		t.Fatalf("complete direct upgrade: %v", err)
-	}
-	if want := []string{"prepare_direct_backup", "activate_direct_target", "check_direct_target"}; !reflect.DeepEqual(runtime.calls, want) {
-		t.Fatalf("direct runtime calls = %#v, want %#v", runtime.calls, want)
 	}
 	state, err := store.Load(context.Background())
 	if err != nil {
@@ -478,11 +477,37 @@ func TestJobEngineCompletesSingleHopDirectTargetWithoutPlan(t *testing.T) {
 	}
 }
 
+func TestReceiptBoundEngineRejectsPersistedLegacyJobIntoMaintenance(t *testing.T) {
+	store, jobID := seedQueuedExecutionJob(t)
+	runtime := &receiptDirectRuntime{current: "v1.0.0", result: DirectUpdateSucceeded}
+	engine := NewJobEngine(store, nil)
+	engine.SetDirectRuntime(runtime)
+	if err := engine.RunActive(context.Background()); err == nil {
+		t.Fatal("persisted legacy job was accepted")
+	}
+	state, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := state.Jobs[jobID]
+	if job.Status != JobFailed || job.ServiceAvailable || job.ErrorCode != "legacy_job_unsupported" || state.DesiredState != DesiredMaintenance {
+		t.Fatalf("persisted legacy job did not fail closed: %#v / %q", job, state.DesiredState)
+	}
+	if len(runtime.targets) != 0 {
+		t.Fatalf("persisted legacy job reached direct wrapper: %#v", runtime.targets)
+	}
+	if operations := publicJobOperations(job); len(operations) != 0 {
+		t.Fatalf("rejected legacy job exposed recovery operations: %#v", operations)
+	}
+}
+
 func TestJobEngineDirectTargetAutomaticallyRestoresOnHealthFailure(t *testing.T) {
 	t.Parallel()
 	store, jobID := seedQueuedDirectExecutionJob(t)
-	runtime := &fakeUpgradeRuntime{checkTargetErr: errors.New("unhealthy")}
-	if err := NewJobEngine(store, runtime).RunActive(context.Background()); err == nil {
+	runtime := &receiptDirectRuntime{current: "v1.0.0", result: DirectUpdateFailed, err: errors.New("unhealthy")}
+	engine := NewJobEngine(store, nil)
+	engine.SetDirectRuntime(runtime)
+	if err := engine.RunActive(context.Background()); err == nil {
 		t.Fatal("expected direct target health failure")
 	}
 	state, err := store.Load(context.Background())
@@ -490,8 +515,8 @@ func TestJobEngineDirectTargetAutomaticallyRestoresOnHealthFailure(t *testing.T)
 		t.Fatal(err)
 	}
 	job := state.Jobs[jobID]
-	if job.Status != JobRolledBack || job.CurrentVersion != "v1.0.0" || !job.ServiceAvailable || state.DesiredState != DesiredRunning {
-		t.Fatalf("direct target did not automatically restore: %#v / %q", job, state.DesiredState)
+	if job.Status != JobFailed || job.CurrentVersion != "v1.0.0" || !job.ServiceAvailable || state.DesiredState != DesiredRunning {
+		t.Fatalf("direct target failure did not preserve the available prior runtime: %#v / %q", job, state.DesiredState)
 	}
 	if operations := publicJobOperations(job); len(operations) != 0 {
 		t.Fatalf("rolled-back direct job exposed manual rollback: %#v", operations)

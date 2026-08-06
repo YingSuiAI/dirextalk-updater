@@ -56,9 +56,10 @@ split 输出目录必须由 root 所有且权限为 `0700`；`.env`、`.manifest
 匹配已完成的 production receipt。输出目录与 wrapper 路径的每一级父目录都必须由
 root 所有、不是符号链接，且不可被 group/world 写入。
 
-安装必须提供两个固定、root 所有、不可被 group/world 写入的可执行文件：
+安装必须提供三个固定、root 所有、不可被 group/world 写入的可执行文件：
 
 - `/var/dirextalk-message-server/deploy/split-agent/scripts/update-agent-local.sh`
+- `/var/dirextalk-message-server/deploy/split-agent/scripts/update-message-server-local.sh`
 - `/var/dirextalk-message-server/deploy/split-agent/scripts/restart-agent-local.sh`
 
 wrapper 依赖 Bash、coreutils、awk、grep、Python 3、jq、Docker Engine 和 Docker
@@ -120,12 +121,22 @@ watchdog 使用同一组 receipt-bound 身份，不发现 Release、不拉取 `l
 修复范围。它只在期望状态为 `running` 时工作：连续三次观察失败才修复，十分钟内
 最多三次，耗尽后进入十五分钟 degraded cooldown。
 
-当前 split runtime 会明确拒绝空 `{}` status 和 direct target-version job。因此
-Message Server 的 `release.v2` 直接服务端更新能力会 fail-closed 为 updater
-unavailable。正式命令没有 wiring 旧 Compose runtime，配置或 API 也无法选择它。
-要支持 split Message Server 更新，必须新增独立 receipt-bound adapter，覆盖 split
-环境身份、数据库与 volume 备份/恢复、init/migration、不可变目标提交、receipt 与
-容器身份替换、内外健康检查以及精确回滚。
+空 `{}` status 请求会从同一 receipt-bound 容器与不可变环境身份读取 Message Server
+版本。direct target-version job 仅以如下固定参数调用 wrapper：
+
+```text
+/var/dirextalk-message-server/split <target-version>
+```
+
+wrapper 只从 target version 推导
+`docker.io/dirextalk/message-server:<target-version>`，解析不可变 repository digest，
+通过 canonical split Compose 文件只重建 `message-server` 服务，并事务提交受保护的
+image attestation、manifest、环境与 cleanup receipt。任何 mutation 前都会先写入
+durable journal；进程或主机中断后以同一 target 再次调用时，会依据该 journal 完成目标
+提交，或精确恢复旧不可变镜像及受保护 control files。退出 `0` 表示成功，`3` 表示预期
+负态，`1` 表示基础设施或回滚失败。updater 在记录成功、旧 runtime 仍可用或
+maintenance 前始终重新检查 receipt-bound runtime。正式命令不接入旧 Compose
+runtime，配置或 API 也无法选择它。
 
 ## 发布资产
 

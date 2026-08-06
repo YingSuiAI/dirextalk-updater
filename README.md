@@ -65,6 +65,7 @@ The installation must provide these fixed root-owned, non-group/world-writable
 executables:
 
 - `/var/dirextalk-message-server/deploy/split-agent/scripts/update-agent-local.sh`
+- `/var/dirextalk-message-server/deploy/split-agent/scripts/update-message-server-local.sh`
 - `/var/dirextalk-message-server/deploy/split-agent/scripts/restart-agent-local.sh`
 
 The wrappers require Bash, coreutils, awk, grep, Python 3, jq, Docker Engine,
@@ -134,14 +135,27 @@ release, pulls `latest`, or expands its repair scope. It only repairs while the
 desired state is `running`, after three failed observations, with at most three
 attempts in ten minutes and a fifteen-minute degraded cooldown.
 
-An empty `{}` status request and direct target-version job request are
-deliberately unavailable in this split runtime. Consequently the Message
-Server `release.v2` direct server-update surface fails closed with updater
-unavailable. The old Compose runtime is not wired by the production command and
-cannot be selected through config or API. A split Message Server update needs
-a dedicated receipt-bound adapter covering its environment identity, database
-and volume backup/restore, init/migration, immutable target commit, receipt and
-container identity replacement, public/internal health, and exact rollback.
+An empty `{}` status request reads the Message Server version from the same
+receipt-bound container and immutable environment identity. A direct
+target-version job invokes the fixed wrapper with exactly:
+
+```text
+/var/dirextalk-message-server/split <target-version>
+```
+
+The wrapper derives only `docker.io/dirextalk/message-server:<target-version>`,
+resolves it to an immutable repository digest, recreates only the
+`message-server` service through the canonical split Compose files, and
+transactionally commits the protected image attestation, manifest,
+environment, and cleanup receipt. Before any mutation it writes a durable
+journal. Re-invoking the same target after a process or host interruption uses
+that journal to finish committing the target or exactly restore the previous
+immutable image and protected control files. Exit `0` means success, `3` means
+an expected negative result, and `1` means an infrastructure or rollback
+failure. The updater always re-inspects the receipt-bound runtime before
+recording success, an available prior runtime, or maintenance. The old Compose
+runtime is not wired by the production command and cannot be selected through
+config or API.
 
 ## Release assets
 

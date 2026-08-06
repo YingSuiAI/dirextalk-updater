@@ -49,6 +49,27 @@ func writeVersion() error {
 	return encoder.Encode(buildinfo.Current())
 }
 
+type productionRuntime interface {
+	updater.DirectUpdateJobRuntime
+	updater.AgentJobRuntime
+}
+
+func newProductionService(store *updater.StateStore, controlToken string, runtime productionRuntime) (*updater.Service, *updater.HostOperationGate, error) {
+	engine := updater.NewJobEngine(store, nil)
+	engine.SetAgentRuntime(runtime)
+	engine.SetDirectRuntime(runtime)
+	hostGate := updater.NewHostOperationGate()
+	service, err := updater.NewService(
+		store,
+		controlToken,
+		updater.WithDirectJobRuntime(runtime),
+		updater.WithAgentJobRuntime(runtime),
+		updater.WithJobEngine(engine),
+		updater.WithHostOperationGate(hostGate),
+	)
+	return service, hostGate, err
+}
+
 func runServer(configPath string) error {
 	config, controlToken, err := loadRuntimeConfig(configPath)
 	if err != nil {
@@ -56,23 +77,12 @@ func runServer(configPath string) error {
 	}
 	store := updater.NewStateStore(filepath.Join(config.StateDir, "runtime.json"))
 	splitRuntime := updater.NewSplitAgentRuntime()
-	engine := updater.NewJobEngine(store, nil)
-	engine.SetAgentRuntime(splitRuntime)
-	hostGate := updater.NewHostOperationGate()
-	watchdog := updater.NewWatchdog(store, splitRuntime, hostGate)
-	watchdog.SetLogger(log.Printf)
-	options := []updater.ServiceOption{
-		updater.WithJobEngine(engine), updater.WithHostOperationGate(hostGate),
-	}
-	options = append(options, updater.WithAgentJobRuntime(splitRuntime))
-	service, err := updater.NewService(
-		store,
-		controlToken,
-		options...,
-	)
+	service, hostGate, err := newProductionService(store, controlToken, splitRuntime)
 	if err != nil {
 		return err
 	}
+	watchdog := updater.NewWatchdog(store, splitRuntime, hostGate)
+	watchdog.SetLogger(log.Printf)
 	listener, err := updater.ListenUnix(config.SocketPath)
 	if err != nil {
 		return err

@@ -636,7 +636,7 @@ func publicJobView(job Job) publicJob {
 
 func publicJobOperations(job Job) []JobOperation {
 	operations := []JobOperation{}
-	if job.AgentRelease != nil {
+	if job.AgentRelease != nil || job.DirectRelease != nil || job.ErrorCode == "legacy_job_unsupported" {
 		return operations
 	}
 	if job.Status == JobFailed && !job.ServiceAvailable {
