@@ -12,36 +12,7 @@ import (
 
 const (
 	SupportedConfigVersion = 1
-
-	AllowedComposeProject  = string(ComposeProjectStandard)
-	AllowedComposeFile     = "/var/dirextalk-message-server/docker-compose.yml"
-	AllowedImageRepository = "dirextalk/message-server"
 )
-
-var fixedServices = [...]string{"postgres", "message-init", "message-server", "caddy"}
-
-type CaddyMode string
-type ComposeProject string
-
-const (
-	CaddyModeCompose CaddyMode = "compose"
-	CaddyModeSystemd CaddyMode = "systemd"
-
-	ComposeProjectStandard ComposeProject = "dirextalk-p2p"
-	ComposeProjectLegacy   ComposeProject = "dirextalk-message-server"
-)
-
-func (mode CaddyMode) valid() bool {
-	return mode == CaddyModeCompose || mode == CaddyModeSystemd
-}
-
-func (project ComposeProject) valid() bool {
-	return project == ComposeProjectStandard || project == ComposeProjectLegacy
-}
-
-func FixedServices() []string {
-	return append([]string(nil), fixedServices[:]...)
-}
 
 type Config struct {
 	SchemaVersion    int    `json:"schema_version"`

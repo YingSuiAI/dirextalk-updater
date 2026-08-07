@@ -18,13 +18,16 @@ func TestControlStatusReadsPinnedRuntimeAndExposesReadiness(t *testing.T) {
 	if unknown.Code != http.StatusBadRequest {
 		t.Fatalf("status accepted caller version: %d %s", unknown.Code, unknown.Body.String())
 	}
+	if null := postJSON(t, service.Handler(), controlStatusPath, `null`, testControlToken, ""); null.Code != http.StatusBadRequest {
+		t.Fatalf("status accepted null: %d %s", null.Code, null.Body.String())
+	}
 	response := postJSON(t, service.Handler(), controlStatusPath, `{}`, testControlToken, "")
 	if response.Code != http.StatusOK {
 		t.Fatalf("status: %d %s", response.Code, response.Body.String())
 	}
 	var status StatusResponse
 	decodeResponse(t, response, &status)
-	if !status.Available || !status.UpdaterReady || status.DirectContractVersion != DirectContractVersion || status.CurrentVersion != "v1.0.0" || status.DesiredState != DesiredRunning || status.ActiveJob != nil {
+	if !status.Available || !status.UpdaterReady || status.CurrentVersion != "v1.0.0" || status.DesiredState != DesiredRunning || status.ActiveJob != nil || status.Agent.Available || len(status.Agent.Reasons) != 1 || status.Agent.Reasons[0] != "agent_release_unavailable" {
 		t.Fatalf("unexpected direct status: %#v", status)
 	}
 }
@@ -37,7 +40,7 @@ func TestControlStatusReportsActiveJobAsNotReady(t *testing.T) {
 	response := postJSON(t, service.Handler(), controlStatusPath, `{}`, testControlToken, "")
 	var status StatusResponse
 	decodeResponse(t, response, &status)
-	if status.UpdaterReady || status.ActiveJob == nil || status.ActiveJob.JobID != ticket.JobID || status.ActiveJob.TargetVersion != "v1.0.3" {
+	if status.UpdaterReady || status.ActiveJob == nil || status.ActiveJob.JobID != ticket.JobID || status.ActiveJob.Component != ComponentServer || status.ActiveJob.TargetVersion != "v1.0.3" {
 		t.Fatalf("active job was not surfaced: %#v", status)
 	}
 }
@@ -51,8 +54,24 @@ func TestControlStatusReportsReadyWithoutReleaseSource(t *testing.T) {
 	response := postJSON(t, service.Handler(), controlStatusPath, `{}`, testControlToken, "")
 	var status StatusResponse
 	decodeResponse(t, response, &status)
-	if !status.UpdaterReady || status.DirectContractVersion != DirectContractVersion {
+	if !status.UpdaterReady {
 		t.Fatalf("release-source-free updater did not report ready: %#v", status)
+	}
+}
+
+func TestControlStatusExposesReceiptBoundAgentVersion(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	direct := &directControlRuntime{currentVersion: "v1.2.0"}
+	agent := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.1", ServerVersion: "v1.2.0"}}
+	service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(agent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := postJSON(t, service.Handler(), controlStatusPath, `{}`, testControlToken, "")
+	var status StatusResponse
+	decodeResponse(t, response, &status)
+	if status.CurrentVersion != "v1.2.0" || !status.Agent.Available || status.Agent.CurrentVersion != "v1.0.1" || len(status.Agent.Reasons) != 0 {
+		t.Fatalf("unexpected receipt-bound status: %#v", status)
 	}
 }
 

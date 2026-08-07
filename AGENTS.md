@@ -7,16 +7,16 @@
 - Version 1 supports Ubuntu 22.04 and 24.04 on `linux/amd64`. Host-mutating commands fail closed elsewhere; read-only version/release inspection may run on development hosts.
 - The frozen v1 control API stays on the root-owned Unix socket. Do not add TCP, arbitrary service names, Compose paths, commands, images, digests, or shell input.
 - Read the README's frozen v1 API/runtime contract and focused tests before changing routes, request shapes, allowlists, job semantics, or watchdog behavior.
-- Root configuration owns the fixed Compose/Caddy topology. API callers request declarative operations only.
+- The completed root-owned split receipt owns the fixed Message Server and three-container Agent topology. API callers request declarative operations only.
 
 ## Safety Invariants
 
 - Require root and root-owned regular non-symlink config/token files with exact `0600` permissions.
 - Treat control and per-job bearers as secrets. Persist hashes/references only; keep tokens out of logs, errors, argv, fixtures, and reports.
 - Persist state atomically and durably. Create a job and enter `upgrading` transactionally; allow one active job and reject external desired-state changes while it runs.
-- Same-key idempotent replay recovers the committed job and remains bound to its target version.
-- The authenticated upstream server owns central target-version authorization. The updater enforces canonical newer versions, fixed repository/tag derivation, host readiness, backup/restore, and recovery without rediscovering release metadata or requiring predecessor edges or target digests. Legacy bootstrap behavior is limited to its explicit tested migration path.
-- The watchdog operates only fixed code-owned services and already configured canonical tags or legacy immutable pins. It does not discover releases, pull `latest`, migrate, or expand its repair scope.
+- Same-key idempotent replay recovers the committed job and remains bound to its component, target version, and Agent minimum server version.
+- The authenticated upstream server owns central target-version authorization. The updater accepts one five-field `server|agent` job shape, revalidates the receipt-bound runtime, and never rediscovers release metadata. It does not accept plan tokens, client versions, compatibility requests, or old state schemas.
+- The watchdog operates only fixed code-owned services and the current receipt-bound canonical image identity. It does not discover releases, pull `latest`, migrate, or expand its repair scope.
 
 ## Change And Verification
 

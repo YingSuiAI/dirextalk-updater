@@ -21,7 +21,6 @@ import (
 const (
 	apiPrefix               = "/_dirextalk/updater/v1/"
 	controlJobsPath         = apiPrefix + "control/jobs"
-	controlJobsReplayPath   = controlJobsPath + "/replay"
 	controlStatusPath       = apiPrefix + "control/status"
 	controlDesiredStatePath = apiPrefix + "control/desired-state"
 	publicJobsPrefix        = apiPrefix + "jobs/"
@@ -146,12 +145,6 @@ func (service *Service) Handler() http.Handler {
 
 func (service *Service) serveHTTP(response http.ResponseWriter, request *http.Request) {
 	switch {
-	case request.URL.Path == controlJobsReplayPath:
-		if request.Method != http.MethodPost {
-			writeAPIError(response, http.StatusMethodNotAllowed, "method_not_allowed")
-			return
-		}
-		service.replayJobTicket(response, request)
 	case request.URL.Path == controlJobsPath:
 		if request.Method != http.MethodPost {
 			writeAPIError(response, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -177,30 +170,12 @@ func (service *Service) serveHTTP(response http.ResponseWriter, request *http.Re
 	}
 }
 
-type createJobRequest struct {
-	TargetVersion        string
-	TargetVersionPresent bool
-	PlanToken            string
-	PlanTokenPresent     bool
-	IdempotencyKey       string
-	// ClientVersion remains accepted while older message servers migrate to the
-	// simplified contract. Central authorization, not this field, gates targets.
-	ClientVersion        string
-	ClientVersionPresent bool
-	Confirm              string
-}
-
 type createJobWireRequest struct {
-	TargetVersion  strictJSONString `json:"target_version"`
-	PlanToken      strictJSONString `json:"plan_token"`
-	IdempotencyKey strictJSONString `json:"idempotency_key"`
-	ClientVersion  strictJSONString `json:"client_version"`
-	Confirm        strictJSONString `json:"confirm"`
-}
-
-type replayJobRequest struct {
-	TargetVersion  string `json:"target_version"`
-	IdempotencyKey string `json:"idempotency_key"`
+	Component            strictJSONString `json:"component"`
+	TargetVersion        strictJSONString `json:"target_version"`
+	MinimumServerVersion strictJSONString `json:"minimum_server_version"`
+	IdempotencyKey       strictJSONString `json:"idempotency_key"`
+	Confirm              strictJSONString `json:"confirm"`
 }
 
 type JobTicket struct {
@@ -211,26 +186,22 @@ type JobTicket struct {
 }
 
 type publicJob struct {
-	JobID            string         `json:"job_id"`
-	Status           JobStatus      `json:"status"`
-	CurrentVersion   string         `json:"current_version,omitempty"`
-	TargetVersion    string         `json:"target_version"`
-	CurrentStep      JobStep        `json:"current_step,omitempty"`
-	CompletedSteps   int            `json:"completed_steps"`
-	TotalSteps       int            `json:"total_steps"`
-	CompletedHops    int            `json:"completed_hops"`
-	TotalHops        int            `json:"total_hops"`
-	ServiceAvailable bool           `json:"service_available"`
-	LastSafeVersion  string         `json:"last_safe_version,omitempty"`
-	ErrorCode        string         `json:"error_code,omitempty"`
-	ErrorMessage     string         `json:"error_message,omitempty"`
-	Operations       []JobOperation `json:"operations"`
-	CreatedAt        time.Time      `json:"created_at"`
-	UpdatedAt        time.Time      `json:"updated_at"`
-}
-
-type JobOperation struct {
-	Kind string `json:"kind"`
+	JobID            string           `json:"job_id"`
+	Component        ReleaseComponent `json:"component"`
+	Status           JobStatus        `json:"status"`
+	CurrentVersion   string           `json:"current_version,omitempty"`
+	TargetVersion    string           `json:"target_version"`
+	CurrentStep      JobStep          `json:"current_step,omitempty"`
+	CompletedSteps   int              `json:"completed_steps"`
+	TotalSteps       int              `json:"total_steps"`
+	CompletedHops    int              `json:"completed_hops"`
+	TotalHops        int              `json:"total_hops"`
+	ServiceAvailable bool             `json:"service_available"`
+	LastSafeVersion  string           `json:"last_safe_version,omitempty"`
+	ErrorCode        string           `json:"error_code,omitempty"`
+	ErrorMessage     string           `json:"error_message,omitempty"`
+	CreatedAt        time.Time        `json:"created_at"`
+	UpdatedAt        time.Time        `json:"updated_at"`
 }
 
 func (service *Service) createJob(response http.ResponseWriter, request *http.Request) {
@@ -238,31 +209,26 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 		writeAPIError(response, http.StatusUnauthorized, "control_token_required")
 		return
 	}
-	var wire createJobWireRequest
-	if err := decodeControlRequest(response, request, &wire, "job request"); err != nil {
+	var input createJobWireRequest
+	if err := decodeControlRequest(response, request, &input, "job request"); err != nil {
 		writeAPIError(response, http.StatusBadRequest, "invalid_request: "+err.Error())
 		return
 	}
-	input := createJobRequest{
-		TargetVersion: wire.TargetVersion.Value, TargetVersionPresent: wire.TargetVersion.Present,
-		PlanToken: wire.PlanToken.Value, PlanTokenPresent: wire.PlanToken.Present,
-		IdempotencyKey: wire.IdempotencyKey.Value,
-		ClientVersion:  wire.ClientVersion.Value, ClientVersionPresent: wire.ClientVersion.Present,
-		Confirm: wire.Confirm.Value,
+	component := ReleaseComponent(strings.TrimSpace(input.Component.Value))
+	targetVersion := strings.TrimSpace(input.TargetVersion.Value)
+	minimumServerVersion := strings.TrimSpace(input.MinimumServerVersion.Value)
+	idempotencyKey := strings.TrimSpace(input.IdempotencyKey.Value)
+	valid := input.Component.Present && input.TargetVersion.Present && input.MinimumServerVersion.Present && input.IdempotencyKey.Present && input.Confirm.Present &&
+		component.valid() && canonicalUUIDPattern.MatchString(idempotencyKey) && input.Confirm.Value == applyConfirmation
+	if component == ComponentServer {
+		_, targetErr := parseCanonicalServerVersion("target_version", targetVersion)
+		valid = valid && targetErr == nil && minimumServerVersion == ""
+	} else if component == ComponentAgent {
+		_, targetErr := parseCanonicalVersion("target_version", targetVersion)
+		_, minimumErr := parseCanonicalVersion("minimum_server_version", minimumServerVersion)
+		valid = valid && targetErr == nil && minimumErr == nil
 	}
-	input.TargetVersion = strings.TrimSpace(input.TargetVersion)
-	input.PlanToken = strings.TrimSpace(input.PlanToken)
-	input.IdempotencyKey = strings.TrimSpace(input.IdempotencyKey)
-	if input.PlanTokenPresent {
-		if service.agentRuntime == nil {
-			writeAPIError(response, http.StatusBadRequest, "invalid_request: unknown field plan_token")
-			return
-		}
-		service.createAgentJob(response, request, input)
-		return
-	}
-	_, targetErr := parseCanonicalVersion("target_version", input.TargetVersion)
-	if !input.TargetVersionPresent || targetErr != nil || !canonicalUUIDPattern.MatchString(input.IdempotencyKey) || input.Confirm != applyConfirmation {
+	if !valid {
 		writeAPIError(response, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -271,15 +237,19 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 		writeAPIError(response, http.StatusInternalServerError, "state_read_failed")
 		return
 	}
-	if _, exists := snapshot.Idempotency[input.IdempotencyKey]; exists {
-		service.rotateJobTicket(response, request, replayJobRequest{TargetVersion: input.TargetVersion, IdempotencyKey: input.IdempotencyKey}, http.StatusAccepted)
+	if _, exists := snapshot.Idempotency[idempotencyKey]; exists {
+		service.rotateJobTicket(response, request, component, targetVersion, minimumServerVersion, idempotencyKey)
 		return
 	}
-	if service.directRuntime == nil {
+	if component == ComponentServer && service.directRuntime == nil {
 		writeAPIError(response, http.StatusServiceUnavailable, "updater_not_ready")
 		return
 	}
-	if rejection := preflightDirectJob(snapshot); rejection != nil {
+	if component == ComponentAgent && (service.agentRuntime == nil || service.directRuntime == nil) {
+		writeAPIError(response, http.StatusServiceUnavailable, "agent_updater_not_ready")
+		return
+	}
+	if rejection := preflightJob(snapshot); rejection != nil {
 		writeAPIError(response, rejection.status, rejection.code)
 		return
 	}
@@ -291,13 +261,21 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 	if request.Context().Err() != nil {
 		return
 	}
-	currentVersion, currentErr := service.directRuntime.CurrentVersion(request.Context())
-	if currentErr != nil {
+	currentVersion, runtimeServerVersion, inspectErr := service.inspectJobRuntime(request.Context(), component)
+	if inspectErr != nil {
 		writeAPIError(response, http.StatusServiceUnavailable, "runtime_status_unavailable")
 		return
 	}
 	current, currentParseErr := parseCanonicalVersion("current_version", currentVersion)
-	target, _ := parseCanonicalVersion("target_version", input.TargetVersion)
+	target, _ := parseCanonicalVersion("target_version", targetVersion)
+	if component == ComponentServer {
+		current, currentParseErr = parseCanonicalServerVersion("current_version", currentVersion)
+		target, _ = parseCanonicalServerVersion("target_version", targetVersion)
+		if currentParseErr == nil && strings.HasPrefix(currentVersion, "dev") != strings.HasPrefix(targetVersion, "dev") {
+			writeAPIError(response, http.StatusConflict, "target_channel_mismatch")
+			return
+		}
+	}
 	if currentParseErr != nil {
 		writeAPIError(response, http.StatusServiceUnavailable, "runtime_status_unavailable")
 		return
@@ -306,14 +284,25 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 		writeAPIError(response, http.StatusConflict, "target_not_newer")
 		return
 	}
-	targetRelease := DirectRelease{Version: input.TargetVersion}
+	if component == ComponentAgent {
+		server, serverErr := parseCanonicalServerVersion("message-server version", runtimeServerVersion)
+		minimum, _ := parseCanonicalVersion("minimum_server_version", minimumServerVersion)
+		if serverErr != nil {
+			writeAPIError(response, http.StatusServiceUnavailable, "runtime_status_unavailable")
+			return
+		}
+		if strings.HasPrefix(runtimeServerVersion, "dev") || server.LessThan(minimum) {
+			writeAPIError(response, http.StatusConflict, "agent_requires_newer_server")
+			return
+		}
+	}
 
 	var ticket JobTicket
 	var rejection *mutationRejection
 	err = service.store.Update(request.Context(), func(state *RuntimeState) error {
-		if _, exists := state.Idempotency[input.IdempotencyKey]; exists {
+		if _, exists := state.Idempotency[idempotencyKey]; exists {
 			var rotateErr error
-			ticket, rotateErr = rotatePersistedJobTicket(state, input.IdempotencyKey, input.TargetVersion, service.now().UTC())
+			ticket, rotateErr = rotatePersistedJobTicket(state, component, targetVersion, minimumServerVersion, idempotencyKey, service.now().UTC())
 			return rotateErr
 		}
 		if hasActiveJob(*state) {
@@ -333,12 +322,12 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 		now := service.now().UTC()
 		job := Job{
 			ID:                "job_" + jobIDToken,
+			Component:         component,
 			Status:            JobQueued,
-			DirectRelease:     &targetRelease,
 			BearerTokenHashes: []string{tokenHash(rawBearer)},
-			IdempotencyKey:    input.IdempotencyKey,
+			IdempotencyKey:    idempotencyKey,
 			CurrentVersion:    currentVersion,
-			TargetVersion:     targetRelease.Version,
+			TargetVersion:     targetVersion,
 			CurrentStep:       JobStepValidate,
 			TotalSteps:        executionTotalSteps,
 			TotalHops:         1,
@@ -347,8 +336,13 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		}
+		if component == ComponentServer {
+			job.DirectRelease = &DirectRelease{Version: targetVersion}
+		} else {
+			job.AgentRelease = &AgentRelease{Version: targetVersion, MinimumServerVersion: minimumServerVersion}
+		}
 		state.Jobs[job.ID] = job
-		state.Idempotency[input.IdempotencyKey] = job.ID
+		state.Idempotency[idempotencyKey] = job.ID
 		state.DesiredState = DesiredUpgrading
 		suppressWatchdog(state)
 		ticket = JobTicket{JobID: job.ID, JobToken: rawBearer, StatusURL: publicJobPath(job.ID), Status: job.Status}
@@ -366,173 +360,31 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 	writeJSON(response, http.StatusAccepted, ticket)
 }
 
-func (service *Service) createAgentJob(response http.ResponseWriter, request *http.Request, input createJobRequest) {
-	if input.PlanToken == "" || input.TargetVersionPresent || input.ClientVersionPresent || !canonicalUUIDPattern.MatchString(input.IdempotencyKey) || input.Confirm != applyConfirmation {
-		writeAPIError(response, http.StatusBadRequest, "invalid_request")
-		return
+func (service *Service) inspectJobRuntime(ctx context.Context, component ReleaseComponent) (string, string, error) {
+	if component == ComponentServer {
+		version, err := service.directRuntime.CurrentVersion(ctx)
+		return version, version, err
 	}
-	if service.agentRuntime == nil {
-		writeAPIError(response, http.StatusServiceUnavailable, "agent_updater_not_ready")
-		return
-	}
-	planHash := tokenHash(input.PlanToken)
-	snapshot, err := service.store.Load(request.Context())
+	status, err := service.agentRuntime.Inspect(ctx)
 	if err != nil {
-		writeAPIError(response, http.StatusInternalServerError, "state_read_failed")
-		return
+		return "", "", err
 	}
-	if existingID, exists := snapshot.Idempotency[input.IdempotencyKey]; exists {
-		service.rotateAgentJobTicket(response, request, existingID, planHash)
-		return
-	}
-	plan, ok := snapshot.AgentPlans[planHash]
-	if !ok || !plan.ExpiresAt.After(service.now()) {
-		writeAPIError(response, http.StatusConflict, "plan_invalid_or_expired")
-		return
-	}
-	if hasActiveJob(snapshot) || snapshot.DesiredState != DesiredRunning {
-		writeAPIError(response, http.StatusConflict, "operation_in_progress")
-		return
-	}
-	if request.Context().Err() != nil {
-		return
-	}
-	releaseHostGate := service.hostGate.BeginMutation()
-	defer releaseHostGate()
-	if request.Context().Err() != nil {
-		return
-	}
-	status, err := service.agentRuntime.Inspect(request.Context())
-	if err != nil || status.CurrentVersion != plan.CurrentVersion {
-		writeAPIError(response, http.StatusConflict, "agent_release_changed")
-		return
-	}
-	server, serverErr := parseCanonicalVersion("message-server version", status.ServerVersion)
-	minimum, minimumErr := parseCanonicalVersion("minimum server version", plan.Release.MinimumServerVersion)
-	if serverErr != nil || minimumErr != nil || server.LessThan(minimum) {
-		writeAPIError(response, http.StatusConflict, "agent_requires_newer_server")
-		return
-	}
-
-	var ticket JobTicket
-	var rejection *mutationRejection
-	err = service.store.Update(request.Context(), func(state *RuntimeState) error {
-		if existingID, exists := state.Idempotency[input.IdempotencyKey]; exists {
-			job := state.Jobs[existingID]
-			if job.AgentPlanTokenHash != planHash {
-				return rejectMutation(http.StatusConflict, "idempotency_conflict")
-			}
-			return rotateAgentTicketInState(&ticket, state, job, service.now().UTC())
-		}
-		bound, ok := state.AgentPlans[planHash]
-		if !ok || !bound.ExpiresAt.After(service.now()) || bound != plan {
-			return rejectMutation(http.StatusConflict, "plan_invalid_or_expired")
-		}
-		if hasActiveJob(*state) || state.DesiredState != DesiredRunning {
-			return rejectMutation(http.StatusConflict, "operation_in_progress")
-		}
-		for _, existing := range state.Jobs {
-			if existing.AgentPlanTokenHash == planHash {
-				return rejectMutation(http.StatusConflict, "plan_already_used")
-			}
-		}
-		jobIDToken, tokenErr := randomToken(18)
-		if tokenErr != nil {
-			return rejectMutation(http.StatusInternalServerError, "token_generation_failed")
-		}
-		rawBearer, tokenErr := randomToken(32)
-		if tokenErr != nil {
-			return rejectMutation(http.StatusInternalServerError, "token_generation_failed")
-		}
-		now := service.now().UTC()
-		job := Job{
-			ID: "job_" + jobIDToken, Status: JobQueued, AgentRelease: &plan.Release,
-			AgentPlanTokenHash: planHash, BearerTokenHashes: []string{tokenHash(rawBearer)},
-			IdempotencyKey: input.IdempotencyKey, CurrentVersion: plan.CurrentVersion,
-			TargetVersion: plan.Release.Version, CurrentStep: JobStepValidate,
-			TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true,
-			LastSafeVersion: plan.CurrentVersion, CreatedAt: now, UpdatedAt: now,
-		}
-		state.Jobs[job.ID] = job
-		state.Idempotency[input.IdempotencyKey] = job.ID
-		state.DesiredState = DesiredUpgrading
-		suppressWatchdog(state)
-		ticket = JobTicket{JobID: job.ID, JobToken: rawBearer, StatusURL: publicJobPath(job.ID), Status: job.Status}
-		return nil
-	})
+	serverVersion, err := service.directRuntime.CurrentVersion(ctx)
 	if err != nil {
-		if errors.As(err, &rejection) {
-			writeAPIError(response, rejection.status, rejection.code)
-		} else {
-			writeAPIError(response, http.StatusInternalServerError, "state_write_failed")
-		}
-		return
+		return "", "", err
 	}
-	service.wakeJobRunner()
-	writeJSON(response, http.StatusAccepted, ticket)
+	if status.ServerVersion != serverVersion {
+		return "", "", fmt.Errorf("Agent receipt Message Server version does not match the receipt-bound server runtime")
+	}
+	return status.CurrentVersion, serverVersion, nil
 }
 
-func (service *Service) rotateAgentJobTicket(response http.ResponseWriter, request *http.Request, jobID, planHash string) {
-	var ticket JobTicket
-	var rejection *mutationRejection
-	err := service.store.Update(request.Context(), func(state *RuntimeState) error {
-		job, ok := state.Jobs[jobID]
-		if !ok {
-			return rejectMutation(http.StatusInternalServerError, "state_inconsistent")
-		}
-		if job.AgentPlanTokenHash != planHash {
-			return rejectMutation(http.StatusConflict, "idempotency_conflict")
-		}
-		return rotateAgentTicketInState(&ticket, state, job, service.now().UTC())
-	})
-	if err != nil {
-		if errors.As(err, &rejection) {
-			writeAPIError(response, rejection.status, rejection.code)
-		} else {
-			writeAPIError(response, http.StatusInternalServerError, "state_write_failed")
-		}
-		return
-	}
-	writeJSON(response, http.StatusAccepted, ticket)
-}
-
-func rotateAgentTicketInState(ticket *JobTicket, state *RuntimeState, job Job, now time.Time) error {
-	rawBearer, err := randomToken(32)
-	if err != nil {
-		return rejectMutation(http.StatusInternalServerError, "token_generation_failed")
-	}
-	job.BearerTokenHashes = append(job.BearerTokenHashes, tokenHash(rawBearer))
-	job.UpdatedAt = now
-	state.Jobs[job.ID] = job
-	*ticket = JobTicket{JobID: job.ID, JobToken: rawBearer, StatusURL: publicJobPath(job.ID), Status: job.Status}
-	return nil
-}
-
-func (service *Service) replayJobTicket(response http.ResponseWriter, request *http.Request) {
-	if !service.controlAuthorized(request) {
-		writeAPIError(response, http.StatusUnauthorized, "control_token_required")
-		return
-	}
-	var input replayJobRequest
-	if err := decodeControlRequest(response, request, &input, "job replay request"); err != nil {
-		writeAPIError(response, http.StatusBadRequest, "invalid_request: "+err.Error())
-		return
-	}
-	input.TargetVersion = strings.TrimSpace(input.TargetVersion)
-	input.IdempotencyKey = strings.TrimSpace(input.IdempotencyKey)
-	if _, err := parseCanonicalVersion("target_version", input.TargetVersion); err != nil || !canonicalUUIDPattern.MatchString(input.IdempotencyKey) {
-		writeAPIError(response, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	service.rotateJobTicket(response, request, input, http.StatusOK)
-}
-
-func (service *Service) rotateJobTicket(response http.ResponseWriter, request *http.Request, input replayJobRequest, successStatus int) {
+func (service *Service) rotateJobTicket(response http.ResponseWriter, request *http.Request, component ReleaseComponent, targetVersion, minimumServerVersion, idempotencyKey string) {
 	var ticket JobTicket
 	var rejection *mutationRejection
 	err := service.store.Update(request.Context(), func(state *RuntimeState) error {
 		var rotateErr error
-		ticket, rotateErr = rotatePersistedJobTicket(state, input.IdempotencyKey, input.TargetVersion, service.now().UTC())
+		ticket, rotateErr = rotatePersistedJobTicket(state, component, targetVersion, minimumServerVersion, idempotencyKey, service.now().UTC())
 		return rotateErr
 	})
 	if err != nil {
@@ -543,10 +395,10 @@ func (service *Service) rotateJobTicket(response http.ResponseWriter, request *h
 		}
 		return
 	}
-	writeJSON(response, successStatus, ticket)
+	writeJSON(response, http.StatusAccepted, ticket)
 }
 
-func rotatePersistedJobTicket(state *RuntimeState, idempotencyKey, targetVersion string, now time.Time) (JobTicket, error) {
+func rotatePersistedJobTicket(state *RuntimeState, component ReleaseComponent, targetVersion, minimumServerVersion, idempotencyKey string, now time.Time) (JobTicket, error) {
 	existingID, exists := state.Idempotency[idempotencyKey]
 	if !exists {
 		return JobTicket{}, rejectMutation(http.StatusNotFound, "idempotency_not_found")
@@ -555,10 +407,10 @@ func rotatePersistedJobTicket(state *RuntimeState, idempotencyKey, targetVersion
 	if !exists {
 		return JobTicket{}, rejectMutation(http.StatusInternalServerError, "state_inconsistent")
 	}
-	if job.AgentRelease != nil {
+	if job.Component != component || job.TargetVersion != targetVersion {
 		return JobTicket{}, rejectMutation(http.StatusConflict, "idempotency_conflict")
 	}
-	if job.TargetVersion != targetVersion {
+	if component == ComponentAgent && (job.AgentRelease == nil || job.AgentRelease.MinimumServerVersion != minimumServerVersion) {
 		return JobTicket{}, rejectMutation(http.StatusConflict, "idempotency_conflict")
 	}
 	rawBearer, err := randomToken(32)
@@ -571,7 +423,7 @@ func rotatePersistedJobTicket(state *RuntimeState, idempotencyKey, targetVersion
 	return JobTicket{JobID: job.ID, JobToken: rawBearer, StatusURL: publicJobPath(job.ID), Status: job.Status}, nil
 }
 
-func preflightDirectJob(state RuntimeState) *mutationRejection {
+func preflightJob(state RuntimeState) *mutationRejection {
 	if hasActiveJob(state) {
 		return &mutationRejection{status: http.StatusConflict, code: "operation_in_progress"}
 	}
@@ -616,6 +468,7 @@ func (service *Service) getJob(response http.ResponseWriter, request *http.Reque
 func publicJobView(job Job) publicJob {
 	return publicJob{
 		JobID:            job.ID,
+		Component:        job.Component,
 		Status:           job.Status,
 		CurrentVersion:   job.CurrentVersion,
 		TargetVersion:    job.TargetVersion,
@@ -628,26 +481,14 @@ func publicJobView(job Job) publicJob {
 		LastSafeVersion:  job.LastSafeVersion,
 		ErrorCode:        job.ErrorCode,
 		ErrorMessage:     job.ErrorMessage,
-		Operations:       publicJobOperations(job),
 		CreatedAt:        job.CreatedAt,
 		UpdatedAt:        job.UpdatedAt,
 	}
 }
 
-func publicJobOperations(job Job) []JobOperation {
-	operations := []JobOperation{}
-	if job.AgentRelease != nil || job.DirectRelease != nil || job.ErrorCode == "legacy_job_unsupported" {
-		return operations
-	}
-	if job.Status == JobFailed && !job.ServiceAvailable {
-		operations = append(operations, JobOperation{Kind: "restart"})
-	}
-	return operations
-}
-
 func (service *Service) servePublicJob(response http.ResponseWriter, request *http.Request) {
 	response.Header().Set("Access-Control-Allow-Origin", "*")
-	response.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	response.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
 	response.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type")
 	if request.Method == http.MethodOptions {
 		response.WriteHeader(http.StatusNoContent)
@@ -663,92 +504,7 @@ func (service *Service) servePublicJob(response http.ResponseWriter, request *ht
 		service.getJob(response, request, parts[0])
 		return
 	}
-	if len(parts) == 2 && parts[0] != "" && parts[1] == "restart" {
-		if request.Method != http.MethodPost {
-			writeAPIError(response, http.StatusMethodNotAllowed, "method_not_allowed")
-			return
-		}
-		service.startJobOperation(response, request, parts[0], parts[1])
-		return
-	}
 	writeAPIError(response, http.StatusNotFound, "job_not_found")
-}
-
-func (service *Service) startJobOperation(response http.ResponseWriter, request *http.Request, jobID, kind string) {
-	var input struct{}
-	if err := decodeControlRequest(response, request, &input, "job operation request"); err != nil {
-		writeAPIError(response, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bearer := bearerToken(request.Header.Get("Authorization"))
-	snapshot, err := service.store.Load(request.Context())
-	if err != nil {
-		writeAPIError(response, http.StatusInternalServerError, "state_read_failed")
-		return
-	}
-	snapshotJob, ok := snapshot.Jobs[jobID]
-	if !ok {
-		writeAPIError(response, http.StatusNotFound, "job_not_found")
-		return
-	}
-	if !jobTokenAllowed(snapshotJob, bearer) {
-		writeAPIError(response, http.StatusUnauthorized, "job_token_required")
-		return
-	}
-	operationAllowed := false
-	for _, operation := range publicJobOperations(snapshotJob) {
-		if operation.Kind == kind {
-			operationAllowed = true
-			break
-		}
-	}
-	if !operationAllowed {
-		writeAPIError(response, http.StatusConflict, "operation_not_available")
-		return
-	}
-	releaseHostGate := service.hostGate.BeginMutation()
-	defer releaseHostGate()
-	var updated Job
-	var rejection *mutationRejection
-	err = service.store.Update(request.Context(), func(state *RuntimeState) error {
-		job, ok := state.Jobs[jobID]
-		if !ok {
-			return rejectMutation(http.StatusNotFound, "job_not_found")
-		}
-		if !jobTokenAllowed(job, bearer) {
-			return rejectMutation(http.StatusUnauthorized, "job_token_required")
-		}
-		allowed := false
-		for _, operation := range publicJobOperations(job) {
-			if operation.Kind == kind {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return rejectMutation(http.StatusConflict, "operation_not_available")
-		}
-		state.DesiredState = DesiredUpgrading
-		suppressWatchdog(state)
-		job.ServiceAvailable = false
-		job.RecoveryAttempts = 0
-		job.Status = JobRestarting
-		job.CurrentStep = JobStepRestart
-		job.UpdatedAt = service.now().UTC()
-		state.Jobs[jobID] = job
-		updated = job
-		return nil
-	})
-	if err != nil {
-		if errors.As(err, &rejection) {
-			writeAPIError(response, rejection.status, rejection.code)
-		} else {
-			writeAPIError(response, http.StatusInternalServerError, "state_write_failed")
-		}
-		return
-	}
-	service.wakeJobRunner()
-	writeJSON(response, http.StatusAccepted, publicJobView(updated))
 }
 
 type mutationRejection struct {

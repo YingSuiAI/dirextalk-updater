@@ -21,8 +21,6 @@ const (
 	fixedSplitAgentUpdatePath  = "/var/dirextalk-message-server/deploy/split-agent/scripts/update-agent-local.sh"
 	fixedSplitDirectUpdatePath = "/var/dirextalk-message-server/deploy/split-agent/scripts/update-message-server-local.sh"
 	fixedSplitAgentRestartPath = "/var/dirextalk-message-server/deploy/split-agent/scripts/restart-agent-local.sh"
-	agentPlanLifetime          = 15 * time.Minute
-	maxUnreferencedAgentPlans  = 64
 )
 
 type AgentRelease struct {
@@ -97,30 +95,6 @@ func (release AgentRelease) Validate() error {
 	return nil
 }
 
-type AgentPlan struct {
-	CurrentVersion string       `json:"current_version"`
-	Release        AgentRelease `json:"release"`
-	ExpiresAt      time.Time    `json:"expires_at"`
-}
-
-func (plan AgentPlan) Validate() error {
-	if _, err := parseCanonicalVersion("agent current version", plan.CurrentVersion); err != nil {
-		return err
-	}
-	if err := plan.Release.Validate(); err != nil {
-		return err
-	}
-	current, _ := parseCanonicalVersion("agent current version", plan.CurrentVersion)
-	target, _ := parseCanonicalVersion("agent target version", plan.Release.Version)
-	if !current.LessThan(target) {
-		return fmt.Errorf("agent target version must be newer")
-	}
-	if plan.ExpiresAt.IsZero() {
-		return fmt.Errorf("agent plan expiry is required")
-	}
-	return nil
-}
-
 type AgentRuntimeStatus struct {
 	CurrentVersion string
 	ServerVersion  string
@@ -144,6 +118,54 @@ type agentHostCommandRunner interface {
 }
 
 type execAgentHostCommandRunner struct{}
+
+type limitedWriter struct {
+	writer    io.Writer
+	remaining int64
+	exceeded  bool
+}
+
+func (writer *limitedWriter) Write(data []byte) (int, error) {
+	original := len(data)
+	accepted := 0
+	if writer.remaining > 0 {
+		part := data
+		if int64(len(part)) > writer.remaining {
+			part = part[:writer.remaining]
+		}
+		if _, err := writer.writer.Write(part); err != nil {
+			return 0, err
+		}
+		accepted = len(part)
+		writer.remaining -= int64(len(part))
+	}
+	if accepted < original {
+		writer.exceeded = true
+	}
+	return original, nil
+}
+
+type watchdogEventWriter struct {
+	pending []byte
+	notify  func()
+}
+
+func (writer *watchdogEventWriter) Write(data []byte) (int, error) {
+	original := len(data)
+	writer.pending = append(writer.pending, data...)
+	for {
+		newline := bytes.IndexByte(writer.pending, '\n')
+		if newline < 0 {
+			break
+		}
+		line := bytes.TrimSpace(writer.pending[:newline])
+		writer.pending = writer.pending[newline+1:]
+		if len(line) > 0 {
+			writer.notify()
+		}
+	}
+	return original, nil
+}
 
 func (execAgentHostCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -234,9 +256,6 @@ func (runtime *SplitAgentRuntime) UpdateDirect(ctx context.Context, release Dire
 	}
 	if err := release.Validate(); err != nil {
 		return DirectUpdateFailed, err
-	}
-	if release.ImageDigest != "" {
-		return DirectUpdateFailed, fmt.Errorf("receipt-bound direct update accepts only a target version")
 	}
 	if err := runtime.validateExecutable(runtime.directUpdatePath); err != nil {
 		return DirectUpdateFailed, err
@@ -474,7 +493,7 @@ func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, im
 			return "", fmt.Errorf("Agent services do not use one image ID")
 		}
 	}
-	return runtime.inspectImageVersion(ctx, imageID)
+	return runtime.inspectStableImageVersion(ctx, imageID)
 }
 
 func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id, imageRef string) (string, error) {
@@ -486,16 +505,28 @@ func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id, 
 	if len(parts) != 5 || parts[0] != id || parts[1] != imageRef || parts[3] != "running" || parts[4] != "healthy" {
 		return "", fmt.Errorf("receipt-bound message-server is not healthy on the protected image")
 	}
-	return runtime.inspectImageVersion(ctx, parts[2])
+	return runtime.inspectServerImageVersion(ctx, parts[2])
 }
 
-func (runtime *SplitAgentRuntime) inspectImageVersion(ctx context.Context, imageID string) (string, error) {
+func (runtime *SplitAgentRuntime) inspectStableImageVersion(ctx context.Context, imageID string) (string, error) {
 	output, err := runtime.runner.Run(ctx, "docker", "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.version"}}`, imageID)
 	if err != nil {
 		return "", err
 	}
 	version := strings.TrimSpace(string(output))
 	if _, err := parseCanonicalVersion("OCI image version", version); err != nil {
+		return "", err
+	}
+	return version, nil
+}
+
+func (runtime *SplitAgentRuntime) inspectServerImageVersion(ctx context.Context, imageID string) (string, error) {
+	output, err := runtime.runner.Run(ctx, "docker", "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.version"}}`, imageID)
+	if err != nil {
+		return "", err
+	}
+	version := strings.TrimSpace(string(output))
+	if _, err := parseCanonicalServerVersion("OCI image version", version); err != nil {
 		return "", err
 	}
 	return version, nil

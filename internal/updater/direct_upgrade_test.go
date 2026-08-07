@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -64,20 +63,6 @@ func TestSplitDirectUpdatePassesFixedWrapperContract(t *testing.T) {
 	}
 }
 
-func TestSplitDirectUpdateRejectsPersistedInfrastructureInput(t *testing.T) {
-	runner := &recordingAgentHostRunner{}
-	runtime := &SplitAgentRuntime{
-		outputDir: fixedSplitAgentOutputDir, directUpdatePath: fixedSplitDirectUpdatePath,
-		runner: runner, validateExecutable: func(string) error { return nil },
-	}
-	result, err := runtime.UpdateDirect(context.Background(), DirectRelease{
-		Version: "v1.2.4", ImageDigest: "sha256:" + strings.Repeat("1", 64),
-	})
-	if err == nil || result != DirectUpdateFailed || runner.name != "" {
-		t.Fatalf("persisted infrastructure input reached wrapper: result=%v err=%v command=%q", result, err, runner.name)
-	}
-}
-
 func TestSplitDirectUpdateMapsWrapperExitContract(t *testing.T) {
 	for _, test := range []struct {
 		exitCode int
@@ -106,7 +91,7 @@ func TestSplitDirectUpdateMapsWrapperExitContract(t *testing.T) {
 func TestReceiptBoundDirectJobQueuesAndExecutesFixedRuntimeUpdate(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 	runtime := &receiptDirectRuntime{current: "v1.2.3", result: DirectUpdateSucceeded}
-	engine := NewJobEngine(store, nil)
+	engine := NewJobEngine(store)
 	engine.SetDirectRuntime(runtime)
 	service, err := NewService(store, testControlToken, WithDirectJobRuntime(runtime), WithJobEngine(engine))
 	if err != nil {
@@ -134,7 +119,7 @@ func TestReceiptBoundDirectJobQueuesAndExecutesFixedRuntimeUpdate(t *testing.T) 
 func TestReceiptBoundDirectFailureRecordsAvailablePriorRuntime(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 	runtime := &receiptDirectRuntime{current: "v1.2.3", result: DirectUpdateFailed, err: errors.New("exit status 1")}
-	engine := NewJobEngine(store, nil)
+	engine := NewJobEngine(store)
 	engine.SetDirectRuntime(runtime)
 	service, err := NewService(store, testControlToken, WithDirectJobRuntime(runtime), WithJobEngine(engine))
 	if err != nil {
@@ -159,7 +144,7 @@ func TestReceiptBoundDirectFailureRecordsAvailablePriorRuntime(t *testing.T) {
 func TestReceiptBoundDirectNegativeWithUnverifiedRuntimeEntersMaintenance(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 	runtime := &receiptDirectRuntime{current: "v1.2.3", result: DirectUpdateNegative}
-	engine := NewJobEngine(store, nil)
+	engine := NewJobEngine(store)
 	engine.SetDirectRuntime(runtime)
 	service, err := NewService(store, testControlToken, WithDirectJobRuntime(runtime), WithJobEngine(engine))
 	if err != nil {
@@ -192,7 +177,7 @@ func TestReceiptBoundDirectJobResumesSameWrapperTargetAfterProcessRestart(t *tes
 		job := state.Jobs[jobID]
 		job.Status = JobPulling
 		job.CurrentStep = JobStepPulling
-		job.CompletedSteps = 2
+		job.CompletedSteps = 1
 		state.Jobs[jobID] = job
 		return nil
 	}); err != nil {
@@ -201,7 +186,7 @@ func TestReceiptBoundDirectJobResumesSameWrapperTargetAfterProcessRestart(t *tes
 	if result, err := runtime.UpdateDirect(context.Background(), target); err != nil || result != DirectUpdateSucceeded {
 		t.Fatalf("first wrapper mutation: result=%v err=%v", result, err)
 	}
-	engine := NewJobEngine(store, nil)
+	engine := NewJobEngine(store)
 	engine.SetDirectRuntime(runtime)
 	if err := engine.RunActive(context.Background()); err != nil {
 		t.Fatalf("resume direct update: %v", err)
@@ -254,14 +239,14 @@ func TestControlDirectJobQueuesAnyNewerCentralTargetWithoutReleaseLookup(t *test
 	}
 	for _, forbidden := range [][]byte{[]byte(`"image_digest"`), []byte(`"release_chain"`), []byte(`"release_index_digest"`), []byte(`"client_version"`)} {
 		if bytes.Contains(data, forbidden) {
-			t.Fatalf("new direct job persisted legacy release metadata %s: %s", forbidden, data)
+			t.Fatalf("new direct job persisted forbidden infrastructure metadata %s: %s", forbidden, data)
 		}
 	}
-	if runtime.currentCalls != 1 || len(state.Jobs) != 1 || len(state.Plans) != 0 {
+	if runtime.currentCalls != 1 || len(state.Jobs) != 1 {
 		t.Fatalf("direct target was not queued without release discovery: current_calls=%d state=%#v", runtime.currentCalls, state)
 	}
 	for _, job := range state.Jobs {
-		if job.DirectRelease == nil || job.DirectRelease.Version != "v1.0.7" || job.DirectRelease.ImageDigest != "" || job.PlanTokenHash != "" || job.ManifestDigest != "" || job.CurrentVersion != "v1.0.5" || job.TargetVersion != "v1.0.7" {
+		if job.Component != ComponentServer || job.DirectRelease == nil || job.DirectRelease.Version != "v1.0.7" || job.CurrentVersion != "v1.0.5" || job.TargetVersion != "v1.0.7" {
 			t.Fatalf("job persisted more than the centrally authorized target version: %#v", job)
 		}
 	}
@@ -273,9 +258,25 @@ func TestControlDirectJobDoesNotRequireClientReleaseMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := `{"target_version":"v1.0.7","idempotency_key":"3d4d8444-2b3d-4f8f-8503-910f58b5b1df","confirm":"apply_release_change"}`
+	body := directJobRequest("v1.0.7", "3d4d8444-2b3d-4f8f-8503-910f58b5b1df")
 	response := postJSON(t, service.Handler(), controlJobsPath, body, testControlToken, "")
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("metadata-free direct request was rejected: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestControlServerJobAcceptsSameChannelDevelopmentVersion(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	service, err := NewService(store, testControlToken, WithDirectJobRuntime(&directControlRuntime{currentVersion: "dev1.0.3"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossChannel := postJSON(t, service.Handler(), controlJobsPath, directJobRequest("v1.0.4", "7e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
+	if crossChannel.Code != http.StatusConflict {
+		t.Fatalf("cross-channel target accepted: %d %s", crossChannel.Code, crossChannel.Body.String())
+	}
+	response := postJSON(t, service.Handler(), controlJobsPath, directJobRequest("dev1.0.4", "6e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("same-channel development target rejected: %d %s", response.Code, response.Body.String())
 	}
 }

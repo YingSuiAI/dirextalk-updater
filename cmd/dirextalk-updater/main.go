@@ -55,7 +55,7 @@ type productionRuntime interface {
 }
 
 func newProductionService(store *updater.StateStore, controlToken string, runtime productionRuntime) (*updater.Service, *updater.HostOperationGate, error) {
-	engine := updater.NewJobEngine(store, nil)
+	engine := updater.NewJobEngine(store)
 	engine.SetAgentRuntime(runtime)
 	engine.SetDirectRuntime(runtime)
 	hostGate := updater.NewHostOperationGate()
