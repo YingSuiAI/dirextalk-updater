@@ -32,10 +32,11 @@ func TestStateStoreAtomicallyReplacesPrivateCurrentState(t *testing.T) {
 
 func TestStateRejectsOldSchemaAndSupersededFields(t *testing.T) {
 	for name, data := range map[string]string{
-		"old schema":  `{"schema_version":7,"desired_state":"running","watchdog":{"status":"unknown"}}`,
-		"plans":       `{"schema_version":8,"desired_state":"running","watchdog":{"status":"unknown"},"plans":{}}`,
-		"agent plans": `{"schema_version":8,"desired_state":"running","watchdog":{"status":"unknown"},"agent_plans":{}}`,
-		"discovery":   `{"schema_version":8,"desired_state":"running","watchdog":{"status":"unknown"},"discovery":{"status":"unknown"}}`,
+		"old schema":      `{"schema_version":8,"desired_state":"running","watchdog":{"status":"unknown"}}`,
+		"plans":           `{"schema_version":9,"desired_state":"running","watchdog":{"status":"unknown"},"plans":{}}`,
+		"agent plans":     `{"schema_version":9,"desired_state":"running","watchdog":{"status":"unknown"},"agent_plans":{}}`,
+		"discovery":       `{"schema_version":9,"desired_state":"running","watchdog":{"status":"unknown"},"discovery":{"status":"unknown"}}`,
+		"rollback status": `{"schema_version":9,"desired_state":"running","watchdog":{"status":"unknown"},"jobs":{"job":{"id":"job","status":"rolled_back"}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "state.json")
@@ -49,10 +50,35 @@ func TestStateRejectsOldSchemaAndSupersededFields(t *testing.T) {
 	}
 }
 
+func TestStateRejectsLegacyLastSafeVersionInsideJob(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	now := time.Now().UTC()
+	state := NewRuntimeState()
+	job := Job{ID: "job_server", Component: ComponentServer, Status: JobQueued, DirectRelease: &DirectRelease{Version: "v1.1.0"}, BearerTokenHashes: []string{tokenHash("bearer")}, IdempotencyKey: "request-server", CurrentVersion: "v1.0.0", TargetVersion: "v1.1.0", CurrentStep: JobStepValidate, TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true, CreatedAt: now, UpdatedAt: now}
+	state.Jobs[job.ID], state.Idempotency[job.IdempotencyKey], state.DesiredState = job, job.ID, DesiredUpgrading
+	if err := store.Save(context.Background(), state); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Replace(string(data), `"service_available": true`, `"service_available": true, "last_safe_version": "v1.0.0"`, 1)
+	if legacy == string(data) {
+		t.Fatal("could not place legacy field inside persisted job")
+	}
+	if err := os.WriteFile(store.Path(), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(context.Background()); err == nil {
+		t.Fatal("legacy last_safe_version inside job was accepted")
+	}
+}
+
 func TestRuntimeStateValidatesCurrentComponentBoundary(t *testing.T) {
 	now := time.Now().UTC()
 	state := NewRuntimeState()
-	job := Job{ID: "job_server", Component: ComponentServer, Status: JobQueued, DirectRelease: &DirectRelease{Version: "v1.1.0"}, BearerTokenHashes: []string{tokenHash("bearer")}, IdempotencyKey: "request-server", CurrentVersion: "v1.0.0", TargetVersion: "v1.1.0", CurrentStep: JobStepValidate, TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true, LastSafeVersion: "v1.0.0", CreatedAt: now, UpdatedAt: now}
+	job := Job{ID: "job_server", Component: ComponentServer, Status: JobQueued, DirectRelease: &DirectRelease{Version: "v1.1.0"}, BearerTokenHashes: []string{tokenHash("bearer")}, IdempotencyKey: "request-server", CurrentVersion: "v1.0.0", TargetVersion: "v1.1.0", CurrentStep: JobStepValidate, TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true, CreatedAt: now, UpdatedAt: now}
 	state.Jobs[job.ID], state.Idempotency[job.IdempotencyKey], state.DesiredState = job, job.ID, DesiredUpgrading
 	if err := state.normalizeAndValidate(); err != nil {
 		t.Fatalf("valid current state rejected: %v", err)

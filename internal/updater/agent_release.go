@@ -55,36 +55,6 @@ func (runtime *SplitAgentRuntime) RepairWatchdog(ctx context.Context) error {
 	return err
 }
 
-func (runtime *SplitAgentRuntime) StreamWatchdogEvents(ctx context.Context, notify func()) error {
-	if notify == nil {
-		return fmt.Errorf("watchdog event callback is required")
-	}
-	_, receipt, err := runtime.readProtectedControlFiles()
-	if err != nil {
-		return err
-	}
-	messageID, agentIDs, err := receiptServiceIDs(receipt)
-	if err != nil {
-		return err
-	}
-	args := []string{"events", "--filter", "event=die", "--filter", "event=stop", "--filter", "event=kill"}
-	for _, id := range []string{messageID, agentIDs["extension-runner"], agentIDs["core-runner"], agentIDs["agent"]} {
-		args = append(args, "--filter", "container="+id)
-	}
-	args = append(args, "--format", "{{.ID}}")
-	if _, production := runtime.runner.(execAgentHostCommandRunner); production {
-		command := exec.CommandContext(ctx, "docker", args...)
-		command.Stdout = &watchdogEventWriter{notify: notify}
-		command.Stderr = io.Discard
-		return command.Run()
-	}
-	output, err := runtime.runner.Run(ctx, "docker", args...)
-	if len(bytes.TrimSpace(output)) > 0 {
-		notify()
-	}
-	return err
-}
-
 func (release AgentRelease) Validate() error {
 	if _, err := parseCanonicalVersion("agent target version", release.Version); err != nil {
 		return err
@@ -141,28 +111,6 @@ func (writer *limitedWriter) Write(data []byte) (int, error) {
 	}
 	if accepted < original {
 		writer.exceeded = true
-	}
-	return original, nil
-}
-
-type watchdogEventWriter struct {
-	pending []byte
-	notify  func()
-}
-
-func (writer *watchdogEventWriter) Write(data []byte) (int, error) {
-	original := len(data)
-	writer.pending = append(writer.pending, data...)
-	for {
-		newline := bytes.IndexByte(writer.pending, '\n')
-		if newline < 0 {
-			break
-		}
-		line := bytes.TrimSpace(writer.pending[:newline])
-		writer.pending = writer.pending[newline+1:]
-		if len(line) > 0 {
-			writer.notify()
-		}
 	}
 	return original, nil
 }

@@ -1,6 +1,6 @@
 # Dirextalk Updater
 
-`dirextalk-updater` is the root host recovery boundary for a containerized message server. Keep it independent so version status, upgrade progress, restart, rollback, desired state, and watchdog recovery remain available while the app is down.
+`dirextalk-updater` is the root host recovery boundary for a containerized message server. Keep it independent so version status, upgrade progress, restart, desired state, and watchdog recovery remain available while the app is down.
 
 ## Supported Contract
 
@@ -15,8 +15,10 @@
 - Treat control and per-job bearers as secrets. Persist hashes/references only; keep tokens out of logs, errors, argv, fixtures, and reports.
 - Persist state atomically and durably. Create a job and enter `upgrading` transactionally; allow one active job and reject external desired-state changes while it runs.
 - Same-key idempotent replay recovers the committed job and remains bound to its component, target version, and Agent minimum server version.
+- Server and Agent release changes are forward-only. An infrastructure failure enters maintenance and requires manual intervention; never reactivate an older release automatically.
+- The updater does not back up, retain, roll back, or delete application images. After the new runtime is healthy and its receipt is committed, the protected wrapper owns precise cleanup of its unreferenced old image; never add global prune or forced shared-image deletion here.
 - The authenticated upstream server owns central target-version authorization. The updater accepts one five-field `server|agent` job shape, revalidates the receipt-bound runtime, and never rediscovers release metadata. It does not accept plan tokens, client versions, compatibility requests, or old state schemas.
-- The watchdog operates only fixed code-owned services and the current receipt-bound canonical image identity. It does not discover releases, pull `latest`, migrate, or expand its repair scope.
+- The watchdog operates only fixed code-owned services and the current receipt-bound canonical image identity. A single five-minute ticker owns reconciliation; Docker events do not bypass the interval. It does not discover releases, pull `latest`, migrate, or expand its repair scope.
 
 ## Change And Verification
 

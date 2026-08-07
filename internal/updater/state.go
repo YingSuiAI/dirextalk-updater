@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const RuntimeStateSchemaVersion = 8
+const RuntimeStateSchemaVersion = 9
 
 type DesiredState string
 
@@ -38,11 +38,10 @@ func (state DesiredState) valid() bool {
 type JobStatus string
 
 const (
-	JobQueued     JobStatus = "queued"
-	JobPulling    JobStatus = "pulling"
-	JobSucceeded  JobStatus = "succeeded"
-	JobFailed     JobStatus = "failed"
-	JobRolledBack JobStatus = "rolled_back"
+	JobQueued    JobStatus = "queued"
+	JobPulling   JobStatus = "pulling"
+	JobSucceeded JobStatus = "succeeded"
+	JobFailed    JobStatus = "failed"
 )
 
 type ReleaseComponent string
@@ -72,7 +71,6 @@ type Job struct {
 	CurrentHop        int              `json:"current_hop,omitempty"`
 	TotalHops         int              `json:"total_hops,omitempty"`
 	ServiceAvailable  bool             `json:"service_available"`
-	LastSafeVersion   string           `json:"last_safe_version,omitempty"`
 	ErrorCode         string           `json:"error_code,omitempty"`
 	ErrorMessage      string           `json:"error_message,omitempty"`
 	CreatedAt         time.Time        `json:"created_at"`

@@ -26,7 +26,7 @@ func (status JobStatus) valid() bool {
 		return true
 	}
 	switch status {
-	case JobQueued, JobSucceeded, JobFailed, JobRolledBack:
+	case JobQueued, JobSucceeded, JobFailed:
 		return true
 	default:
 		return false
@@ -48,7 +48,7 @@ func (job Job) validateExecutionState() error {
 	if job.Status == JobQueued && job.CurrentStep != JobStepValidate {
 		return fmt.Errorf("queued job must start at validation")
 	}
-	if job.Status == JobSucceeded || job.Status == JobFailed || job.Status == JobRolledBack {
+	if job.Status == JobSucceeded || job.Status == JobFailed {
 		if job.CurrentStep != JobStepComplete {
 			return fmt.Errorf("terminal job must be complete")
 		}
@@ -100,9 +100,16 @@ func (engine *JobEngine) runAgentActive(ctx context.Context, job Job) error {
 	if engine.agentRuntime == nil || job.AgentRelease == nil {
 		return fmt.Errorf("job engine Agent runtime is not configured")
 	}
-	return engine.runCurrentRelease(ctx, job, func(ctx context.Context) (bool, error) {
+	return engine.runCurrentRelease(ctx, job, func(ctx context.Context) (releaseUpdateResult, error) {
 		result, err := engine.agentRuntime.Update(ctx, *job.AgentRelease)
-		return result == AgentUpdateNegative, err
+		switch result {
+		case AgentUpdateSucceeded:
+			return releaseUpdateSucceeded, err
+		case AgentUpdateNegative:
+			return releaseUpdateNegative, err
+		default:
+			return releaseUpdateFailed, err
+		}
 	}, func(ctx context.Context) (string, error) {
 		status, err := engine.agentRuntime.Inspect(ctx)
 		return status.CurrentVersion, err
@@ -113,13 +120,28 @@ func (engine *JobEngine) runServerActive(ctx context.Context, job Job) error {
 	if engine.directRuntime == nil || job.DirectRelease == nil {
 		return fmt.Errorf("job engine server runtime is not configured")
 	}
-	return engine.runCurrentRelease(ctx, job, func(ctx context.Context) (bool, error) {
+	return engine.runCurrentRelease(ctx, job, func(ctx context.Context) (releaseUpdateResult, error) {
 		result, err := engine.directRuntime.UpdateDirect(ctx, *job.DirectRelease)
-		return result == DirectUpdateNegative, err
+		switch result {
+		case DirectUpdateSucceeded:
+			return releaseUpdateSucceeded, err
+		case DirectUpdateNegative:
+			return releaseUpdateNegative, err
+		default:
+			return releaseUpdateFailed, err
+		}
 	}, engine.directRuntime.CurrentVersion, "server")
 }
 
-func (engine *JobEngine) runCurrentRelease(ctx context.Context, job Job, update func(context.Context) (bool, error), inspect func(context.Context) (string, error), component string) error {
+type releaseUpdateResult int
+
+const (
+	releaseUpdateSucceeded releaseUpdateResult = iota
+	releaseUpdateNegative
+	releaseUpdateFailed
+)
+
+func (engine *JobEngine) runCurrentRelease(ctx context.Context, job Job, update func(context.Context) (releaseUpdateResult, error), inspect func(context.Context) (string, error), component string) error {
 	if job.Status != JobQueued && job.Status != JobPulling {
 		return fmt.Errorf("active %s job %s has unsupported status %q", component, job.ID, job.Status)
 	}
@@ -128,40 +150,26 @@ func (engine *JobEngine) runCurrentRelease(ctx context.Context, job Job, update 
 	}); err != nil {
 		return err
 	}
-	negative, updateErr := update(ctx)
+	result, updateErr := update(ctx)
 	observed, inspectErr := inspect(ctx)
-	if inspectErr == nil && observed == job.TargetVersion {
+	if result == releaseUpdateSucceeded && updateErr == nil && inspectErr == nil && observed == job.TargetVersion {
 		return engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
 			job.Status, job.CurrentStep = JobSucceeded, JobStepComplete
-			job.CurrentVersion, job.LastSafeVersion = job.TargetVersion, job.TargetVersion
+			job.CurrentVersion = job.TargetVersion
 			job.CurrentHop, job.CompletedSteps, job.ServiceAvailable = 1, executionTotalSteps, true
 			job.ErrorCode, job.ErrorMessage = "", ""
 			state.DesiredState = DesiredRunning
 		})
 	}
-	if negative && inspectErr == nil && observed == job.CurrentVersion {
+	if result == releaseUpdateNegative && updateErr == nil && inspectErr == nil && observed == job.CurrentVersion {
 		persistErr := engine.finishFailed(ctx, job.ID, component+"_update_rejected", "The release change was rejected before a new version was activated.", true, DesiredRunning)
 		return errors.Join(fmt.Errorf("%s update rejected", component), persistErr)
 	}
 	if updateErr == nil {
 		updateErr = fmt.Errorf("adapter result did not match the observed runtime")
 	}
-	if inspectErr == nil && observed == job.CurrentVersion {
-		status := JobFailed
-		if component == "agent" {
-			status = JobRolledBack
-		}
-		persistErr := engine.updateJob(ctx, job.ID, func(stored *Job, state *RuntimeState) {
-			stored.Status, stored.CurrentStep, stored.CompletedSteps = status, JobStepComplete, 0
-			stored.ServiceAvailable = true
-			stored.ErrorCode = component + "_update_failed"
-			stored.ErrorMessage = "The update failed and the prior receipt-bound runtime remains available."
-			state.DesiredState = DesiredRunning
-		})
-		return errors.Join(fmt.Errorf("%s update failed while prior runtime remains available: %w", component, updateErr), persistErr)
-	}
-	persistErr := engine.finishFailed(ctx, job.ID, component+"_recovery_unverified", "The update failed and the receipt-bound runtime could not be verified.", false, DesiredMaintenance)
-	return errors.Join(fmt.Errorf("%s update runtime is unverified: %w", component, updateErr), inspectErr, persistErr)
+	persistErr := engine.finishFailed(ctx, job.ID, component+"_update_failed", "The release change failed; manual intervention is required.", false, DesiredMaintenance)
+	return errors.Join(fmt.Errorf("%s update failed: %w", component, updateErr), inspectErr, persistErr)
 }
 
 func (engine *JobEngine) finishFailed(ctx context.Context, jobID, code, message string, available bool, desired DesiredState) error {

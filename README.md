@@ -140,14 +140,23 @@ The Agent wrapper receives:
 ```
 
 The Agent wrapper owns the one-image, three-container recreation. Both wrappers
-use exit `0` for success, `3` for an expected negative result, and `1` for an
-infrastructure or rollback failure. The updater re-inspects the protected
-runtime before recording success, a healthy prior version, or maintenance.
+use exit `0` for success, `3` for an expected negative result before activation,
+and `1` for an infrastructure failure. Updates are forward-only: an
+infrastructure failure enters maintenance and requires manual intervention.
+The updater records success only when exit `0` has no error and post-inspection
+finds the target version. Exit `1` fails into maintenance even if that target is
+visible; exit `3` remains a running expected-negative only when post-inspection
+finds the original version. The updater never reactivates an older release.
+It does not back up, retain, or delete application images. After health and
+receipt commit, the protected wrapper owns precise cleanup of its unreferenced
+old image; neither the updater nor the wrapper may globally prune or force-delete
+a shared image.
 
 The watchdog uses the same receipt-bound identities. It never discovers a
 release, pulls `latest`, or expands repair scope. It repairs only while desired
-state is `running`, after three failed observations, with at most three attempts
-in ten minutes and a fifteen-minute degraded cooldown.
+state is `running`, on one five-minute ticker, after three failed observations,
+with at most three attempts in ten minutes and a fifteen-minute degraded
+cooldown. Docker events do not trigger additional reconciliations.
 
 ## Release assets
 

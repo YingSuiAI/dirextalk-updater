@@ -197,7 +197,6 @@ type publicJob struct {
 	CompletedHops    int              `json:"completed_hops"`
 	TotalHops        int              `json:"total_hops"`
 	ServiceAvailable bool             `json:"service_available"`
-	LastSafeVersion  string           `json:"last_safe_version,omitempty"`
 	ErrorCode        string           `json:"error_code,omitempty"`
 	ErrorMessage     string           `json:"error_message,omitempty"`
 	CreatedAt        time.Time        `json:"created_at"`
@@ -332,7 +331,6 @@ func (service *Service) createJob(response http.ResponseWriter, request *http.Re
 			TotalSteps:        executionTotalSteps,
 			TotalHops:         1,
 			ServiceAvailable:  true,
-			LastSafeVersion:   currentVersion,
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		}
@@ -478,7 +476,6 @@ func publicJobView(job Job) publicJob {
 		CompletedHops:    job.CurrentHop,
 		TotalHops:        job.TotalHops,
 		ServiceAvailable: job.ServiceAvailable,
-		LastSafeVersion:  job.LastSafeVersion,
 		ErrorCode:        job.ErrorCode,
 		ErrorMessage:     job.ErrorMessage,
 		CreatedAt:        job.CreatedAt,

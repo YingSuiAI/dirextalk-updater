@@ -17,17 +17,22 @@ import (
 )
 
 type fakeAgentJobRuntime struct {
-	mu           sync.Mutex
-	status       AgentRuntimeStatus
-	statusErr    error
-	updateResult AgentUpdateResult
-	updateErr    error
-	updates      []AgentRelease
+	mu                sync.Mutex
+	status            AgentRuntimeStatus
+	statusErr         error
+	postInspectErr    error
+	postUpdateVersion string
+	updateResult      AgentUpdateResult
+	updateErr         error
+	updates           []AgentRelease
 }
 
 func (runtime *fakeAgentJobRuntime) Inspect(context.Context) (AgentRuntimeStatus, error) {
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
+	if len(runtime.updates) > 0 && runtime.postInspectErr != nil {
+		return runtime.status, runtime.postInspectErr
+	}
 	return runtime.status, runtime.statusErr
 }
 
@@ -37,6 +42,9 @@ func (runtime *fakeAgentJobRuntime) Update(_ context.Context, release AgentRelea
 	runtime.updates = append(runtime.updates, release)
 	if runtime.updateResult == AgentUpdateSucceeded && runtime.updateErr == nil {
 		runtime.status.CurrentVersion = release.Version
+	}
+	if runtime.postUpdateVersion != "" {
+		runtime.status.CurrentVersion = runtime.postUpdateVersion
 	}
 	return runtime.updateResult, runtime.updateErr
 }
@@ -208,12 +216,12 @@ func TestCurrentAgentJobQueuesAndExecutesUnifiedImageWrapper(t *testing.T) {
 	}
 }
 
-func TestAgentInfrastructureFailureRecordsVerifiedRollback(t *testing.T) {
+func TestAgentInfrastructureFailureEntersMaintenance(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 	runtime := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.0", ServerVersion: "v1.2.0"}, updateResult: AgentUpdateFailed, updateErr: errors.New("exit status 1")}
 	now := time.Now().UTC()
 	state := NewRuntimeState()
-	job := Job{ID: "job_agent", Component: ComponentAgent, Status: JobQueued, AgentRelease: &AgentRelease{Version: "v1.1.0", MinimumServerVersion: "v1.1.5"}, BearerTokenHashes: []string{tokenHash("bearer")}, IdempotencyKey: "request-agent", CurrentVersion: "v1.0.0", TargetVersion: "v1.1.0", CurrentStep: JobStepValidate, TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true, LastSafeVersion: "v1.0.0", CreatedAt: now, UpdatedAt: now}
+	job := Job{ID: "job_agent", Component: ComponentAgent, Status: JobQueued, AgentRelease: &AgentRelease{Version: "v1.1.0", MinimumServerVersion: "v1.1.5"}, BearerTokenHashes: []string{tokenHash("bearer")}, IdempotencyKey: "request-agent", CurrentVersion: "v1.0.0", TargetVersion: "v1.1.0", CurrentStep: JobStepValidate, TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true, CreatedAt: now, UpdatedAt: now}
 	state.Jobs[job.ID], state.Idempotency[job.IdempotencyKey], state.DesiredState = job, job.ID, DesiredUpgrading
 	if err := store.Save(context.Background(), state); err != nil {
 		t.Fatal(err)
@@ -228,8 +236,62 @@ func TestAgentInfrastructureFailureRecordsVerifiedRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	job = loaded.Jobs[job.ID]
-	if job.Status != JobRolledBack || !job.ServiceAvailable || loaded.DesiredState != DesiredRunning || job.ErrorCode != "agent_update_failed" {
-		t.Fatalf("verified rollback not recorded: %#v", job)
+	if job.Status != JobFailed || job.ServiceAvailable || loaded.DesiredState != DesiredMaintenance || job.ErrorCode != "agent_update_failed" {
+		t.Fatalf("failed Agent update did not enter maintenance: %#v", job)
+	}
+}
+
+func TestAgentJobRequiresExplicitWrapperSuccessAndTargetInspection(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		result            AgentUpdateResult
+		updateErr         error
+		inspectErr        error
+		postUpdateVersion string
+		wantDesired       DesiredState
+		wantCode          string
+		wantAvailable     bool
+	}{
+		{name: "success and target", result: AgentUpdateSucceeded, postUpdateVersion: "v1.1.0", wantDesired: DesiredRunning, wantAvailable: true},
+		{name: "exit one despite target", result: AgentUpdateFailed, updateErr: errors.New("exit status 1"), postUpdateVersion: "v1.1.0", wantDesired: DesiredMaintenance, wantCode: "agent_update_failed"},
+		{name: "success result with error despite target", result: AgentUpdateSucceeded, updateErr: errors.New("wrapper error"), postUpdateVersion: "v1.1.0", wantDesired: DesiredMaintenance, wantCode: "agent_update_failed"},
+		{name: "success with unavailable post inspection", result: AgentUpdateSucceeded, inspectErr: errors.New("inspect failed"), postUpdateVersion: "v1.1.0", wantDesired: DesiredMaintenance, wantCode: "agent_update_failed"},
+		{name: "expected negative at original", result: AgentUpdateNegative, postUpdateVersion: "v1.0.0", wantDesired: DesiredRunning, wantCode: "agent_update_rejected", wantAvailable: true},
+		{name: "expected negative but target visible", result: AgentUpdateNegative, postUpdateVersion: "v1.1.0", wantDesired: DesiredMaintenance, wantCode: "agent_update_failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+			runtime := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.0", ServerVersion: "v1.2.0"}, postInspectErr: test.inspectErr, updateResult: test.result, updateErr: test.updateErr, postUpdateVersion: test.postUpdateVersion}
+			direct := &directControlRuntime{currentVersion: "v1.2.0"}
+			engine := NewJobEngine(store)
+			engine.SetAgentRuntime(runtime)
+			service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(runtime), WithJobEngine(engine))
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := postJSON(t, service.Handler(), controlJobsPath, agentJobRequest("v1.1.0", "v1.1.5", "4e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
+			var ticket JobTicket
+			decodeResponse(t, response, &ticket)
+			runErr := engine.RunActive(context.Background())
+			if test.wantCode == "" && runErr != nil {
+				t.Fatalf("successful update failed: %v", runErr)
+			}
+			if test.wantCode != "" && runErr == nil {
+				t.Fatal("non-success wrapper outcome was accepted")
+			}
+			state, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := state.Jobs[ticket.JobID]
+			wantStatus := JobFailed
+			if test.wantCode == "" {
+				wantStatus = JobSucceeded
+			}
+			if job.Status != wantStatus || job.ErrorCode != test.wantCode || job.ServiceAvailable != test.wantAvailable || state.DesiredState != test.wantDesired {
+				t.Fatalf("job/state = %#v / %q", job, state.DesiredState)
+			}
+		})
 	}
 }
 

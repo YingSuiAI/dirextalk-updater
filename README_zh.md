@@ -105,11 +105,17 @@ Agent wrapper 参数固定为：
 ```
 
 Agent wrapper 负责同一镜像的三容器更新。两个 wrapper 均使用退出码 `0` 表示成功、
-`3` 表示预期负态、`1` 表示基础设施或回滚失败；updater 在记录成功、旧版本可用或
-maintenance 前重新检查受保护 runtime。
+`3` 表示激活前的预期负态、`1` 表示基础设施失败。Server 与 Agent 更新只允许单向
+前进。只有 exit `0`、无返回错误且后置检查精确命中目标版本才能记录成功；即使目标
+版本可见，exit `1` 仍进入 maintenance；exit `3` 仅在后置检查仍为原版本时保持 running
+预期负态。updater 不会重新激活旧版本。
+updater 不备份、保留或删除应用镜像。新运行时健康且 receipt 提交后，由受保护 wrapper
+精确清理已无引用的旧镜像；updater 与 wrapper 都不得执行全局 prune，也不得强制删除
+共享镜像。
 
 watchdog 只使用 receipt-bound 身份，不发现 release、不拉取 `latest`、不扩大修复
-范围；仅在 desired state 为 `running` 时修复。
+范围；只由单一五分钟 ticker 触发 reconcile，Docker event 不会额外触发监测，并且仅在
+desired state 为 `running` 时修复。
 
 ## 发布资产
 

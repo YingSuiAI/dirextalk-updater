@@ -12,24 +12,21 @@ const (
 	watchdogMaxAttempts          = 3
 	watchdogAttemptWindow        = 10 * time.Minute
 	watchdogCooldown             = 15 * time.Minute
-	watchdogReconcileInterval    = 30 * time.Second
-	watchdogEventRetryInterval   = 5 * time.Second
+	watchdogReconcileInterval    = 5 * time.Minute
 )
 
 type watchdogRuntime interface {
 	ObserveWatchdog(context.Context) error
 	RepairWatchdog(context.Context) error
-	StreamWatchdogEvents(context.Context, func()) error
 }
 
 type Watchdog struct {
-	store              *StateStore
-	runtime            watchdogRuntime
-	now                func() time.Time
-	reconcileInterval  time.Duration
-	eventRetryInterval time.Duration
-	logf               func(string, ...any)
-	hostGate           *HostOperationGate
+	store             *StateStore
+	runtime           watchdogRuntime
+	now               func() time.Time
+	reconcileInterval time.Duration
+	logf              func(string, ...any)
+	hostGate          *HostOperationGate
 }
 
 func NewWatchdog(store *StateStore, runtime watchdogRuntime, gates ...*HostOperationGate) *Watchdog {
@@ -38,13 +35,12 @@ func NewWatchdog(store *StateStore, runtime watchdogRuntime, gates ...*HostOpera
 		hostGate = gates[0]
 	}
 	return &Watchdog{
-		store:              store,
-		runtime:            runtime,
-		now:                time.Now,
-		reconcileInterval:  watchdogReconcileInterval,
-		eventRetryInterval: watchdogEventRetryInterval,
-		logf:               func(string, ...any) {},
-		hostGate:           hostGate,
+		store:             store,
+		runtime:           runtime,
+		now:               time.Now,
+		reconcileInterval: watchdogReconcileInterval,
+		logf:              func(string, ...any) {},
+		hostGate:          hostGate,
 	}
 }
 
@@ -58,14 +54,6 @@ func (watchdog *Watchdog) Run(ctx context.Context) {
 	if watchdog == nil || watchdog.store == nil || watchdog.runtime == nil {
 		return
 	}
-	triggers := make(chan struct{}, 1)
-	notify := func() {
-		select {
-		case triggers <- struct{}{}:
-		default:
-		}
-	}
-	go watchdog.streamEvents(ctx, notify)
 	ticker := time.NewTicker(watchdog.reconcileInterval)
 	defer ticker.Stop()
 	for {
@@ -73,31 +61,9 @@ func (watchdog *Watchdog) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		case <-triggers:
 		}
 		if err := watchdog.Reconcile(ctx); err != nil {
 			watchdog.logf("watchdog reconciliation failed")
-		}
-	}
-}
-
-func (watchdog *Watchdog) streamEvents(ctx context.Context, notify func()) {
-	for ctx.Err() == nil {
-		err := watchdog.runtime.StreamWatchdogEvents(ctx, notify)
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			notify()
-		}
-		timer := time.NewTimer(watchdog.eventRetryInterval)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return
-		case <-timer.C:
 		}
 	}
 }

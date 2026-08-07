@@ -19,15 +19,20 @@ type directControlRuntime struct {
 }
 
 type receiptDirectRuntime struct {
-	current   string
-	result    DirectUpdateResult
-	err       error
-	statusErr error
-	targets   []DirectRelease
-	results   []DirectUpdateResult
+	current           string
+	postUpdateVersion string
+	result            DirectUpdateResult
+	err               error
+	statusErr         error
+	postInspectErr    error
+	targets           []DirectRelease
+	results           []DirectUpdateResult
 }
 
 func (runtime *receiptDirectRuntime) CurrentVersion(context.Context) (string, error) {
+	if len(runtime.targets) > 0 && runtime.postInspectErr != nil {
+		return runtime.current, runtime.postInspectErr
+	}
 	return runtime.current, runtime.statusErr
 }
 
@@ -39,6 +44,9 @@ func (runtime *receiptDirectRuntime) UpdateDirect(_ context.Context, release Dir
 	}
 	if result == DirectUpdateSucceeded && runtime.err == nil {
 		runtime.current = release.Version
+	}
+	if runtime.postUpdateVersion != "" {
+		runtime.current = runtime.postUpdateVersion
 	}
 	return result, runtime.err
 }
@@ -116,7 +124,7 @@ func TestReceiptBoundDirectJobQueuesAndExecutesFixedRuntimeUpdate(t *testing.T) 
 	}
 }
 
-func TestReceiptBoundDirectFailureRecordsAvailablePriorRuntime(t *testing.T) {
+func TestReceiptBoundDirectFailureEntersMaintenance(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 	runtime := &receiptDirectRuntime{current: "v1.2.3", result: DirectUpdateFailed, err: errors.New("exit status 1")}
 	engine := NewJobEngine(store)
@@ -136,8 +144,61 @@ func TestReceiptBoundDirectFailureRecordsAvailablePriorRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := state.Jobs[ticket.JobID]
-	if job.Status != JobFailed || !job.ServiceAvailable || job.ErrorCode != "server_update_failed" || state.DesiredState != DesiredRunning {
-		t.Fatalf("available prior runtime was not recorded honestly: %#v", job)
+	if job.Status != JobFailed || job.ServiceAvailable || job.ErrorCode != "server_update_failed" || state.DesiredState != DesiredMaintenance {
+		t.Fatalf("failed server update did not enter maintenance: %#v", job)
+	}
+}
+
+func TestServerJobRequiresExplicitWrapperSuccessAndTargetInspection(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		result            DirectUpdateResult
+		updateErr         error
+		inspectErr        error
+		postUpdateVersion string
+		wantDesired       DesiredState
+		wantCode          string
+		wantAvailable     bool
+	}{
+		{name: "success and target", result: DirectUpdateSucceeded, postUpdateVersion: "v1.2.4", wantDesired: DesiredRunning, wantAvailable: true},
+		{name: "exit one despite target", result: DirectUpdateFailed, updateErr: errors.New("exit status 1"), postUpdateVersion: "v1.2.4", wantDesired: DesiredMaintenance, wantCode: "server_update_failed"},
+		{name: "success result with error despite target", result: DirectUpdateSucceeded, updateErr: errors.New("wrapper error"), postUpdateVersion: "v1.2.4", wantDesired: DesiredMaintenance, wantCode: "server_update_failed"},
+		{name: "success with unavailable post inspection", result: DirectUpdateSucceeded, inspectErr: errors.New("inspect failed"), postUpdateVersion: "v1.2.4", wantDesired: DesiredMaintenance, wantCode: "server_update_failed"},
+		{name: "expected negative at original", result: DirectUpdateNegative, postUpdateVersion: "v1.2.3", wantDesired: DesiredRunning, wantCode: "server_update_rejected", wantAvailable: true},
+		{name: "expected negative but target visible", result: DirectUpdateNegative, postUpdateVersion: "v1.2.4", wantDesired: DesiredMaintenance, wantCode: "server_update_failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+			runtime := &receiptDirectRuntime{current: "v1.2.3", result: test.result, err: test.updateErr, postInspectErr: test.inspectErr, postUpdateVersion: test.postUpdateVersion}
+			engine := NewJobEngine(store)
+			engine.SetDirectRuntime(runtime)
+			service, err := NewService(store, testControlToken, WithDirectJobRuntime(runtime), WithJobEngine(engine))
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := postJSON(t, service.Handler(), controlJobsPath, directJobRequest("v1.2.4", "2d4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
+			var ticket JobTicket
+			decodeResponse(t, response, &ticket)
+			runErr := engine.RunActive(context.Background())
+			if test.wantCode == "" && runErr != nil {
+				t.Fatalf("successful update failed: %v", runErr)
+			}
+			if test.wantCode != "" && runErr == nil {
+				t.Fatal("non-success wrapper outcome was accepted")
+			}
+			state, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := state.Jobs[ticket.JobID]
+			wantStatus := JobFailed
+			if test.wantCode == "" {
+				wantStatus = JobSucceeded
+			}
+			if job.Status != wantStatus || job.ErrorCode != test.wantCode || job.ServiceAvailable != test.wantAvailable || state.DesiredState != test.wantDesired {
+				t.Fatalf("job/state = %#v / %q", job, state.DesiredState)
+			}
+		})
 	}
 }
 
@@ -162,7 +223,7 @@ func TestReceiptBoundDirectNegativeWithUnverifiedRuntimeEntersMaintenance(t *tes
 		t.Fatal(err)
 	}
 	job := state.Jobs[ticket.JobID]
-	if job.Status != JobFailed || job.ServiceAvailable || job.ErrorCode != "server_recovery_unverified" || state.DesiredState != DesiredMaintenance {
+	if job.Status != JobFailed || job.ServiceAvailable || job.ErrorCode != "server_update_failed" || state.DesiredState != DesiredMaintenance {
 		t.Fatalf("unverified negative result did not fail closed: %#v / %q", job, state.DesiredState)
 	}
 }
@@ -171,7 +232,7 @@ func TestReceiptBoundDirectJobResumesSameWrapperTargetAfterProcessRestart(t *tes
 	store, jobID := seedQueuedDirectExecutionJob(t)
 	target := *mustLoadJob(t, store, jobID).DirectRelease
 	runtime := &receiptDirectRuntime{
-		current: "v1.0.0", results: []DirectUpdateResult{DirectUpdateSucceeded, DirectUpdateNegative},
+		current: "v1.0.0", results: []DirectUpdateResult{DirectUpdateSucceeded, DirectUpdateSucceeded},
 	}
 	if err := store.Update(context.Background(), func(state *RuntimeState) error {
 		job := state.Jobs[jobID]

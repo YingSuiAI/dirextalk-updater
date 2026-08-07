@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+func TestWatchdogUsesFiveMinuteReconciliationInterval(t *testing.T) {
+	watchdog := NewWatchdog(NewStateStore(t.TempDir()+"/runtime.json"), &fakeWatchdogRuntime{})
+	if watchdog.reconcileInterval != 5*time.Minute {
+		t.Fatalf("reconcile interval = %s", watchdog.reconcileInterval)
+	}
+}
+
 func TestWatchdogRepairsOnlyAfterThreeFailedObservations(t *testing.T) {
 	t.Parallel()
 	store := NewStateStore(t.TempDir() + "/runtime.json")
@@ -206,7 +213,6 @@ func TestIdempotentJobReplayDoesNotCancelInFlightWatchdogRepair(t *testing.T) {
 		job.CurrentHop = job.TotalHops
 		job.CurrentVersion = job.TargetVersion
 		job.ServiceAvailable = true
-		job.LastSafeVersion = job.TargetVersion
 		state.Jobs[job.ID] = job
 		state.DesiredState = DesiredRunning
 		state.Watchdog.Status = WatchdogObserving
@@ -363,23 +369,19 @@ func TestWatchdogHealthyObservationClearsDegradedState(t *testing.T) {
 	}
 }
 
-func TestWatchdogDockerEventTriggersReconciliation(t *testing.T) {
+func TestWatchdogRunReconcilesOnlyOnConfiguredTicker(t *testing.T) {
 	store := NewStateStore(t.TempDir() + "/runtime.json")
-	ready := make(chan struct{})
-	runtime := &fakeWatchdogRuntime{eventReady: ready}
+	runtime := &fakeWatchdogRuntime{}
 	watchdog := NewWatchdog(store, runtime)
-	watchdog.reconcileInterval = time.Hour
-	watchdog.eventRetryInterval = time.Hour
+	watchdog.reconcileInterval = 50 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go watchdog.Run(ctx)
 
-	select {
-	case <-ready:
-	case <-time.After(2 * time.Second):
-		t.Fatal("watchdog did not start Docker event stream")
+	time.Sleep(10 * time.Millisecond)
+	if runtime.observations() != 0 {
+		t.Fatal("watchdog reconciled before the configured ticker fired")
 	}
-	runtime.emitEvent()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if runtime.observations() > 0 {
@@ -387,7 +389,7 @@ func TestWatchdogDockerEventTriggersReconciliation(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("Docker event did not trigger reconciliation")
+	t.Fatal("configured watchdog ticker did not trigger reconciliation")
 }
 
 type fakeWatchdogRuntime struct {
@@ -396,8 +398,6 @@ type fakeWatchdogRuntime struct {
 	repairErr     error
 	observeCalls  int
 	repairCalls   int
-	eventReady    chan struct{}
-	events        chan struct{}
 	afterObserve  func(int)
 	blockRepair   bool
 	repairStarted chan struct{}
@@ -432,35 +432,6 @@ func (runtime *fakeWatchdogRuntime) RepairWatchdog(ctx context.Context) error {
 		return ctx.Err()
 	}
 	return err
-}
-
-func (runtime *fakeWatchdogRuntime) StreamWatchdogEvents(ctx context.Context, notify func()) error {
-	runtime.mu.Lock()
-	if runtime.events == nil {
-		runtime.events = make(chan struct{}, 1)
-	}
-	events := runtime.events
-	ready := runtime.eventReady
-	runtime.eventReady = nil
-	runtime.mu.Unlock()
-	if ready != nil {
-		close(ready)
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-events:
-			notify()
-		}
-	}
-}
-
-func (runtime *fakeWatchdogRuntime) emitEvent() {
-	runtime.mu.Lock()
-	events := runtime.events
-	runtime.mu.Unlock()
-	events <- struct{}{}
 }
 
 func (runtime *fakeWatchdogRuntime) observations() int {

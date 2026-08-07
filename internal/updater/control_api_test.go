@@ -158,7 +158,7 @@ func seedQueuedDirectExecutionJob(t *testing.T) (*StateStore, string) {
 	state := NewRuntimeState()
 	now := time.Now().UTC()
 	target := DirectRelease{Version: "v1.0.3"}
-	job := Job{ID: "job_direct_execution", Component: ComponentServer, Status: JobQueued, DirectRelease: &target, BearerTokenHashes: []string{tokenHash("bearer")}, IdempotencyKey: "direct-execution-test", CurrentVersion: "v1.0.0", TargetVersion: target.Version, CurrentStep: JobStepValidate, TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true, LastSafeVersion: "v1.0.0", CreatedAt: now, UpdatedAt: now}
+	job := Job{ID: "job_direct_execution", Component: ComponentServer, Status: JobQueued, DirectRelease: &target, BearerTokenHashes: []string{tokenHash("bearer")}, IdempotencyKey: "direct-execution-test", CurrentVersion: "v1.0.0", TargetVersion: target.Version, CurrentStep: JobStepValidate, TotalSteps: executionTotalSteps, TotalHops: 1, ServiceAvailable: true, CreatedAt: now, UpdatedAt: now}
 	state.Jobs[job.ID], state.Idempotency[job.IdempotencyKey], state.DesiredState = job, job.ID, DesiredUpgrading
 	if err := store.Save(context.Background(), state); err != nil {
 		t.Fatal(err)
