@@ -31,5 +31,5 @@ job bearer。没有 plan token、client version、独立 replay route、兼容�
 ## 执行
 
 server 与 Agent 分别调用固定 wrapper。Agent 仍是同一个 Agent 镜像、三个隔离容器。
-wrapper 退出 `0/3/1` 分别映射成功、预期负态、基础设施/回滚失败；updater 在闭合任务
+wrapper 退出 `0/3/1` 分别映射成功、预期负态、基础设施/单向事务失败；updater 在闭合任务
 前重新检查 receipt-bound runtime。
