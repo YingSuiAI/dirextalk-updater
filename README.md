@@ -8,8 +8,9 @@ Compose path, output directory, service, image, digest, repository, or URL.
 The daemon has one production runtime: the receipt-bound split stack at
 `/var/dirextalk-message-server/split`. It observes and repairs only the exact
 Message Server, Agent, extension-runner, and core-runner identities recorded by
-that installation. The three Agent services run one immutable
-`dirextalk/agent@sha256:...` image in three containers.
+that installation. The three Agent services run one `dirextalk/agent:latest`
+release image in three containers; the protected runtime records the expected
+formal version and source revision and the updater verifies both OCI labels.
 
 Version 1 supports Ubuntu 22.04 and 24.04 on `linux/amd64`.
 

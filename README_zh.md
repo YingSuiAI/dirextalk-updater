@@ -6,7 +6,8 @@ digest、仓库或 URL。
 
 正式运行时只有 `/var/dirextalk-message-server/split` 下由 receipt 绑定的 stack。
 updater 只观察和修复 receipt 中记录的 Message Server、Agent、extension-runner 和
-core-runner；三个 Agent 服务使用同一个不可变 Agent 镜像、三个独立容器。
+core-runner；三个 Agent 服务使用同一个 `dirextalk/agent:latest` 正式发布镜像、三个
+独立容器，受保护运行时记录预期正式版本和源码 revision，updater 核对对应 OCI 标签。
 
 第一版支持 Ubuntu 22.04/24.04 `linux/amd64`。普通开发需要 Go 1.24 或更高版本，
 正式发布固定 Go 1.24.13：

@@ -56,6 +56,20 @@ type recordingAgentHostRunner struct {
 	runErr error
 }
 
+type queuedAgentHostRunner struct {
+	outputs [][]byte
+	calls   int
+}
+
+func (runner *queuedAgentHostRunner) Run(_ context.Context, _ string, _ ...string) ([]byte, error) {
+	if runner.calls >= len(runner.outputs) {
+		return nil, fmt.Errorf("unexpected host command %d", runner.calls)
+	}
+	output := runner.outputs[runner.calls]
+	runner.calls++
+	return output, nil
+}
+
 func (runner *recordingAgentHostRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
 	runner.name = name
 	runner.args = append([]string(nil), args...)
@@ -63,13 +77,34 @@ func (runner *recordingAgentHostRunner) Run(_ context.Context, name string, args
 }
 
 func TestSplitRuntimeUsesDistinctStableAgentAndServerVersionContracts(t *testing.T) {
-	runner := &recordingAgentHostRunner{output: []byte("dev1.2.3\n")}
+	runner := &recordingAgentHostRunner{output: []byte("dev1.2.3|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")}
 	runtime := &SplitAgentRuntime{runner: runner}
-	if version, err := runtime.inspectServerImageVersion(context.Background(), "sha256:image"); err != nil || version != "dev1.2.3" {
+	if version, err := runtime.inspectServerImageVersion(context.Background(), "sha256:image", "dev1.2.3", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err != nil || version != "dev1.2.3" {
 		t.Fatalf("development server image version rejected: version=%q err=%v", version, err)
 	}
-	if _, err := runtime.inspectStableImageVersion(context.Background(), "sha256:image"); err == nil {
+	if _, err := runtime.inspectStableImageVersion(context.Background(), "sha256:image", "dev1.2.3", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
 		t.Fatal("development version was accepted for an Agent image")
+	}
+}
+
+func TestSplitRuntimeAcceptsLatestChannelWithExpectedReleaseIdentity(t *testing.T) {
+	const (
+		imageRef = "docker.io/dirextalk/agent:latest"
+		version  = "v1.0.72"
+		revision = "90b065df5c042e1f75dd3fab36876e8e47953d00"
+		imageID  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	runner := &queuedAgentHostRunner{outputs: [][]byte{
+		[]byte("agent-id|" + imageRef + "|" + imageID + "|running|healthy\n"),
+		[]byte("extension-id|" + imageRef + "|" + imageID + "|running|healthy\n"),
+		[]byte("core-id|" + imageRef + "|" + imageID + "|running|healthy\n"),
+		[]byte(version + "|" + revision + "\n"),
+	}}
+	runtime := &SplitAgentRuntime{runner: runner}
+	ids := map[string]string{"agent": "agent-id", "extension-runner": "extension-id", "core-runner": "core-id"}
+	got, err := runtime.inspectAgentContainers(context.Background(), imageRef, version, revision, ids)
+	if err != nil || got != version || runner.calls != len(runner.outputs) {
+		t.Fatalf("latest runtime: version=%q calls=%d err=%v", got, runner.calls, err)
 	}
 }
 

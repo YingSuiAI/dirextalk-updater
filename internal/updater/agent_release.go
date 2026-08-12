@@ -187,15 +187,19 @@ func (runtime *SplitAgentRuntime) CurrentVersion(ctx context.Context) (string, e
 	if err != nil {
 		return "", err
 	}
-	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE_IMMUTABLE")
-	if err != nil || !isImmutableMessageServerRef(messageRef) {
+	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE")
+	if err != nil || messageRef != "docker.io/dirextalk/message-server:latest" {
 		return "", fmt.Errorf("protected message-server image reference is invalid")
+	}
+	messageVersion, messageRevision, err := expectedReleaseIdentity(env, "DIREXTALK_MESSAGE_SERVER_VERSION", "DIREXTALK_MESSAGE_SOURCE_REVISION", true)
+	if err != nil {
+		return "", err
 	}
 	messageID, _, err := receiptServiceIDs(receipt)
 	if err != nil {
 		return "", err
 	}
-	return runtime.inspectMessageServer(ctx, messageID, messageRef)
+	return runtime.inspectMessageServer(ctx, messageID, messageRef, messageVersion, messageRevision)
 }
 
 func (runtime *SplitAgentRuntime) UpdateDirect(ctx context.Context, release DirectRelease) (DirectUpdateResult, error) {
@@ -234,23 +238,31 @@ func (runtime *SplitAgentRuntime) Inspect(ctx context.Context) (AgentRuntimeStat
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
-	agentRef, err := exactPair(env, "DIREXTALK_AGENT_IMAGE_IMMUTABLE")
-	if err != nil || !isImmutableAgentRef(agentRef) {
+	agentRef, err := exactPair(env, "DIREXTALK_AGENT_IMAGE")
+	if err != nil || agentRef != "docker.io/dirextalk/agent:latest" {
 		return AgentRuntimeStatus{}, fmt.Errorf("protected Agent image reference is invalid")
+	}
+	agentVersion, agentRevision, err := expectedReleaseIdentity(env, "DIREXTALK_AGENT_VERSION", "DIREXTALK_AGENT_SOURCE_REVISION", false)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
 	}
 	messageID, agentIDs, err := receiptServiceIDs(receipt)
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
-	currentVersion, err := runtime.inspectAgentContainers(ctx, agentRef, agentIDs)
+	currentVersion, err := runtime.inspectAgentContainers(ctx, agentRef, agentVersion, agentRevision, agentIDs)
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
-	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE_IMMUTABLE")
-	if err != nil || !isImmutableMessageServerRef(messageRef) {
+	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE")
+	if err != nil || messageRef != "docker.io/dirextalk/message-server:latest" {
 		return AgentRuntimeStatus{}, fmt.Errorf("protected message-server image reference is invalid")
 	}
-	serverVersion, err := runtime.inspectMessageServer(ctx, messageID, messageRef)
+	messageVersion, messageRevision, err := expectedReleaseIdentity(env, "DIREXTALK_MESSAGE_SERVER_VERSION", "DIREXTALK_MESSAGE_SOURCE_REVISION", true)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	serverVersion, err := runtime.inspectMessageServer(ctx, messageID, messageRef, messageVersion, messageRevision)
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
@@ -424,7 +436,7 @@ func receiptServiceIDs(receipt []byte) (string, map[string]string, error) {
 	return messageID, agents, nil
 }
 
-func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, imageRef string, ids map[string]string) (string, error) {
+func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, imageRef, expectedVersion, expectedRevision string, ids map[string]string) (string, error) {
 	imageID := ""
 	for _, service := range []string{"agent", "extension-runner", "core-runner"} {
 		output, err := runtime.runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}|{{.Config.Image}}|{{.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", ids[service])
@@ -441,10 +453,10 @@ func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, im
 			return "", fmt.Errorf("Agent services do not use one image ID")
 		}
 	}
-	return runtime.inspectStableImageVersion(ctx, imageID)
+	return runtime.inspectStableImageVersion(ctx, imageID, expectedVersion, expectedRevision)
 }
 
-func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id, imageRef string) (string, error) {
+func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id, imageRef, expectedVersion, expectedRevision string) (string, error) {
 	output, err := runtime.runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}|{{.Config.Image}}|{{.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", id)
 	if err != nil {
 		return "", fmt.Errorf("inspect receipt-bound message-server: %w", err)
@@ -453,64 +465,60 @@ func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id, 
 	if len(parts) != 5 || parts[0] != id || parts[1] != imageRef || parts[3] != "running" || parts[4] != "healthy" {
 		return "", fmt.Errorf("receipt-bound message-server is not healthy on the protected image")
 	}
-	return runtime.inspectServerImageVersion(ctx, parts[2])
+	return runtime.inspectServerImageVersion(ctx, parts[2], expectedVersion, expectedRevision)
 }
 
-func (runtime *SplitAgentRuntime) inspectStableImageVersion(ctx context.Context, imageID string) (string, error) {
-	output, err := runtime.runner.Run(ctx, "docker", "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.version"}}`, imageID)
+func (runtime *SplitAgentRuntime) inspectStableImageVersion(ctx context.Context, imageID, expectedVersion, expectedRevision string) (string, error) {
+	output, err := runtime.runner.Run(ctx, "docker", "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}`, imageID)
 	if err != nil {
 		return "", err
 	}
-	version := strings.TrimSpace(string(output))
+	version, revision, ok := strings.Cut(strings.TrimSpace(string(output)), "|")
+	if !ok || version != expectedVersion || revision != expectedRevision {
+		return "", fmt.Errorf("Agent image release identity differs from the protected runtime")
+	}
 	if _, err := parseCanonicalVersion("OCI image version", version); err != nil {
 		return "", err
 	}
 	return version, nil
 }
 
-func (runtime *SplitAgentRuntime) inspectServerImageVersion(ctx context.Context, imageID string) (string, error) {
-	output, err := runtime.runner.Run(ctx, "docker", "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.version"}}`, imageID)
+func (runtime *SplitAgentRuntime) inspectServerImageVersion(ctx context.Context, imageID, expectedVersion, expectedRevision string) (string, error) {
+	output, err := runtime.runner.Run(ctx, "docker", "image", "inspect", "--format", `{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}`, imageID)
 	if err != nil {
 		return "", err
 	}
-	version := strings.TrimSpace(string(output))
+	version, revision, ok := strings.Cut(strings.TrimSpace(string(output)), "|")
+	if !ok || version != expectedVersion || revision != expectedRevision {
+		return "", fmt.Errorf("message-server image release identity differs from the protected runtime")
+	}
 	if _, err := parseCanonicalServerVersion("OCI image version", version); err != nil {
 		return "", err
 	}
 	return version, nil
 }
 
+func expectedReleaseIdentity(env []byte, versionKey, revisionKey string, allowDevelopment bool) (string, string, error) {
+	version, versionErr := exactPair(env, versionKey)
+	revision, revisionErr := exactPair(env, revisionKey)
+	if versionErr != nil || revisionErr != nil || len(revision) != 40 || strings.Trim(revision, "0123456789abcdef") != "" {
+		return "", "", fmt.Errorf("protected release identity is invalid")
+	}
+	var err error
+	if allowDevelopment {
+		_, err = parseCanonicalServerVersion(versionKey, version)
+	} else {
+		_, err = parseCanonicalVersion(versionKey, version)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("protected release identity is invalid")
+	}
+	return version, revision, nil
+}
+
 func sha256Hex(data []byte) string {
 	digest := sha256.Sum256(data)
 	return fmt.Sprintf("%x", digest[:])
-}
-
-func isImmutableAgentRef(value string) bool {
-	prefix := "dirextalk/agent@sha256:"
-	value = strings.TrimPrefix(value, "docker.io/")
-	if !strings.HasPrefix(value, prefix) || len(value) != len(prefix)+64 {
-		return false
-	}
-	for _, character := range strings.TrimPrefix(value, prefix) {
-		if !strings.ContainsRune("0123456789abcdef", character) {
-			return false
-		}
-	}
-	return true
-}
-
-func isImmutableMessageServerRef(value string) bool {
-	prefix := "dirextalk/message-server@sha256:"
-	value = strings.TrimPrefix(value, "docker.io/")
-	if !strings.HasPrefix(value, prefix) || len(value) != len(prefix)+64 {
-		return false
-	}
-	for _, character := range strings.TrimPrefix(value, prefix) {
-		if !strings.ContainsRune("0123456789abcdef", character) {
-			return false
-		}
-	}
-	return true
 }
 
 func validateRootExecutable(name string) error {
