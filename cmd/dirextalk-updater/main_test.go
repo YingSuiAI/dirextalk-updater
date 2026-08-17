@@ -53,3 +53,44 @@ func TestProductionServiceRegistersDirectAndAgentRuntimes(t *testing.T) {
 		t.Fatalf("receipt-bound component status = %#v", direct)
 	}
 }
+
+func TestSuppressDisabledWatchdogPreservesDesiredState(t *testing.T) {
+	store := updater.NewStateStore(filepath.Join(t.TempDir(), "runtime.json"))
+	if err := store.Update(context.Background(), func(state *updater.RuntimeState) error {
+		state.DesiredState = updater.DesiredMaintenance
+		state.Watchdog.Status = updater.WatchdogHealthy
+		return nil
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	if err := suppressDisabledWatchdog(context.Background(), false, store); err != nil {
+		t.Fatalf("suppress disabled watchdog: %v", err)
+	}
+	state, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if state.DesiredState != updater.DesiredMaintenance || state.Watchdog.Status != updater.WatchdogSuppressed {
+		t.Fatalf("disabled watchdog changed desired state or remained active: %#v", state)
+	}
+}
+
+func TestSuppressDisabledWatchdogLeavesEnabledWatchdogStateUntouched(t *testing.T) {
+	store := updater.NewStateStore(filepath.Join(t.TempDir(), "runtime.json"))
+	if err := store.Update(context.Background(), func(state *updater.RuntimeState) error {
+		state.Watchdog.Status = updater.WatchdogHealthy
+		return nil
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	if err := suppressDisabledWatchdog(context.Background(), true, store); err != nil {
+		t.Fatalf("preserve enabled watchdog: %v", err)
+	}
+	state, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if state.Watchdog.Status != updater.WatchdogHealthy {
+		t.Fatalf("explicitly enabled watchdog state was suppressed: %#v", state.Watchdog)
+	}
+}
