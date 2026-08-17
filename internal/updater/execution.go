@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-const executionTotalSteps = 2
+const (
+	executionTotalSteps = 2
+	maxUpdateAttempts   = 3
+)
 
 type JobStep string
 
@@ -150,26 +153,45 @@ func (engine *JobEngine) runCurrentRelease(ctx context.Context, job Job, update 
 	}); err != nil {
 		return err
 	}
-	result, updateErr := update(ctx)
-	observed, inspectErr := inspect(ctx)
-	if result == releaseUpdateSucceeded && updateErr == nil && inspectErr == nil && observed == job.TargetVersion {
-		return engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
-			job.Status, job.CurrentStep = JobSucceeded, JobStepComplete
-			job.CurrentVersion = job.TargetVersion
-			job.CurrentHop, job.CompletedSteps, job.ServiceAvailable = 1, executionTotalSteps, true
-			job.ErrorCode, job.ErrorMessage = "", ""
-			state.DesiredState = DesiredRunning
-		})
+	var attemptErrors []error
+	for attempt := 1; attempt <= maxUpdateAttempts; attempt++ {
+		result, updateErr := update(ctx)
+		observed, inspectErr := inspect(ctx)
+		if result == releaseUpdateSucceeded && updateErr == nil && inspectErr == nil && observed == job.TargetVersion {
+			return engine.updateJob(ctx, job.ID, func(job *Job, state *RuntimeState) {
+				job.Status, job.CurrentStep = JobSucceeded, JobStepComplete
+				job.CurrentVersion = job.TargetVersion
+				job.CurrentHop, job.CompletedSteps, job.ServiceAvailable = 1, executionTotalSteps, true
+				job.ErrorCode, job.ErrorMessage = "", ""
+				state.DesiredState = DesiredRunning
+			})
+		}
+		if result == releaseUpdateNegative && updateErr == nil && inspectErr == nil && observed == job.CurrentVersion {
+			persistErr := engine.finishFailed(ctx, job.ID, component+"_update_rejected", "The release change was rejected before a new version was activated.", true, DesiredRunning)
+			return errors.Join(fmt.Errorf("%s update rejected", component), persistErr)
+		}
+		if updateErr == nil {
+			updateErr = fmt.Errorf("adapter result did not match the observed runtime")
+		}
+		attemptErr := fmt.Errorf("%s update attempt %d failed: %w", component, attempt, updateErr)
+		if inspectErr != nil {
+			attemptErr = errors.Join(attemptErr, fmt.Errorf("inspect runtime after attempt %d: %w", attempt, inspectErr))
+		}
+		attemptErrors = append(attemptErrors, attemptErr)
+		sourceRestored := inspectErr == nil && observed == job.CurrentVersion
+		if sourceRestored && attempt < maxUpdateAttempts && ctx.Err() == nil {
+			continue
+		}
+		available, desired := false, DesiredMaintenance
+		message := "The release change failed and the previous release could not be verified; manual intervention is required."
+		if sourceRestored {
+			available, desired = true, DesiredRunning
+			message = fmt.Sprintf("The release change failed after %d attempt(s); the previous release was restored and remains available.", attempt)
+		}
+		persistErr := engine.finishFailed(ctx, job.ID, component+"_update_failed", message, available, desired)
+		return errors.Join(append(attemptErrors, persistErr)...)
 	}
-	if result == releaseUpdateNegative && updateErr == nil && inspectErr == nil && observed == job.CurrentVersion {
-		persistErr := engine.finishFailed(ctx, job.ID, component+"_update_rejected", "The release change was rejected before a new version was activated.", true, DesiredRunning)
-		return errors.Join(fmt.Errorf("%s update rejected", component), persistErr)
-	}
-	if updateErr == nil {
-		updateErr = fmt.Errorf("adapter result did not match the observed runtime")
-	}
-	persistErr := engine.finishFailed(ctx, job.ID, component+"_update_failed", "The release change failed; manual intervention is required.", false, DesiredMaintenance)
-	return errors.Join(fmt.Errorf("%s update failed: %w", component, updateErr), inspectErr, persistErr)
+	return fmt.Errorf("%s update exhausted its fixed attempt budget", component)
 }
 
 func (engine *JobEngine) finishFailed(ctx context.Context, jobID, code, message string, available bool, desired DesiredState) error {

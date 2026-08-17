@@ -124,7 +124,7 @@ func TestReceiptBoundDirectJobQueuesAndExecutesFixedRuntimeUpdate(t *testing.T) 
 	}
 }
 
-func TestReceiptBoundDirectFailureEntersMaintenance(t *testing.T) {
+func TestReceiptBoundDirectFailureRetriesThenKeepsRestoredSourceRunning(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 	runtime := &receiptDirectRuntime{current: "v1.2.3", result: DirectUpdateFailed, err: errors.New("exit status 1")}
 	engine := NewJobEngine(store)
@@ -144,8 +144,29 @@ func TestReceiptBoundDirectFailureEntersMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := state.Jobs[ticket.JobID]
-	if job.Status != JobFailed || job.ServiceAvailable || job.ErrorCode != "server_update_failed" || state.DesiredState != DesiredMaintenance {
-		t.Fatalf("failed server update did not enter maintenance: %#v", job)
+	if job.Status != JobFailed || !job.ServiceAvailable || job.ErrorCode != "server_update_failed" || state.DesiredState != DesiredRunning || len(runtime.targets) != maxUpdateAttempts {
+		t.Fatalf("failed server update did not retain its restored source after three attempts: job=%#v targets=%d", job, len(runtime.targets))
+	}
+}
+
+func TestReceiptBoundDirectUpdateSucceedsOnThirdAttempt(t *testing.T) {
+	store, jobID := seedQueuedDirectExecutionJob(t)
+	runtime := &receiptDirectRuntime{
+		current: "v1.0.0",
+		results: []DirectUpdateResult{DirectUpdateFailed, DirectUpdateFailed, DirectUpdateSucceeded},
+	}
+	engine := NewJobEngine(store)
+	engine.SetDirectRuntime(runtime)
+	if err := engine.RunActive(context.Background()); err != nil {
+		t.Fatalf("third update attempt failed: %v", err)
+	}
+	state, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := state.Jobs[jobID]
+	if job.Status != JobSucceeded || job.CurrentVersion != "v1.0.3" || !job.ServiceAvailable || state.DesiredState != DesiredRunning || len(runtime.targets) != maxUpdateAttempts {
+		t.Fatalf("third attempt did not commit the target: job=%#v targets=%d", job, len(runtime.targets))
 	}
 }
 

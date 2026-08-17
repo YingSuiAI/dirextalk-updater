@@ -6,7 +6,7 @@ digest、仓库或 URL。
 
 正式运行时只有 `/var/dirextalk-message-server/split` 下由 receipt 绑定的 stack。
 updater 只观察和修复 receipt 中记录的 Message Server、Agent、extension-runner 和
-core-runner；三个 Agent 服务使用同一个 `dirextalk/agent:latest` 正式发布镜像、三个
+core-runner；三个 Agent 服务使用同一个已准备的 `dirextalk/agent:vX.Y.Z` 正式发布镜像、三个
 独立容器，受保护运行时记录预期正式版本和源码 revision，updater 核对对应 OCI 标签。
 
 第一版支持 Ubuntu 22.04/24.04 `linux/amd64`。普通开发需要 Go 1.24 或更高版本，
@@ -106,10 +106,10 @@ Agent wrapper 参数固定为：
 ```
 
 Agent wrapper 负责同一镜像的三容器更新。两个 wrapper 均使用退出码 `0` 表示成功、
-`3` 表示激活前的预期负态、`1` 表示基础设施失败。Server 与 Agent 更新只允许单向
-前进。只有 exit `0`、无返回错误且后置检查精确命中目标版本才能记录成功；即使目标
-版本可见，exit `1` 仍进入 maintenance；exit `3` 仅在后置检查仍为原版本时保持 running
-预期负态。updater 不会重新激活旧版本。
+`3` 表示激活前的预期负态、`1` 表示基础设施失败。失败的 apply 由 wrapper 恢复并验证
+receipt 绑定的原版本；后置检查确认原版本健康时，updater 最多执行三次完整更新。三次
+均失败后任务记录为失败，但原版本继续以 running 提供服务；只有原版本也无法安全验证时
+才进入 maintenance。exit `3` 仅在后置检查仍为原版本时保持 running 预期负态。
 updater 不备份、保留或删除应用镜像。新运行时健康且 receipt 提交后，由受保护 wrapper
 精确清理已无引用的旧镜像；updater 与 wrapper 都不得执行全局 prune，也不得强制删除
 共享镜像。

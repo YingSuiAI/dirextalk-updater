@@ -87,9 +87,9 @@ func TestSplitRuntimeUsesDistinctStableAgentAndServerVersionContracts(t *testing
 	}
 }
 
-func TestSplitRuntimeAcceptsLatestChannelWithExpectedReleaseIdentity(t *testing.T) {
+func TestSplitRuntimeAcceptsVersionTagWithExpectedReleaseIdentity(t *testing.T) {
 	const (
-		imageRef = "docker.io/dirextalk/agent:latest"
+		imageRef = "docker.io/dirextalk/agent:v1.0.72"
 		version  = "v1.0.72"
 		revision = "90b065df5c042e1f75dd3fab36876e8e47953d00"
 		imageID  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -104,7 +104,7 @@ func TestSplitRuntimeAcceptsLatestChannelWithExpectedReleaseIdentity(t *testing.
 	ids := map[string]string{"agent": "agent-id", "extension-runner": "extension-id", "core-runner": "core-id"}
 	got, err := runtime.inspectAgentContainers(context.Background(), imageRef, version, revision, ids)
 	if err != nil || got != version || runner.calls != len(runner.outputs) {
-		t.Fatalf("latest runtime: version=%q calls=%d err=%v", got, runner.calls, err)
+		t.Fatalf("version-tagged runtime: version=%q calls=%d err=%v", got, runner.calls, err)
 	}
 }
 
@@ -251,7 +251,7 @@ func TestCurrentAgentJobQueuesAndExecutesUnifiedImageWrapper(t *testing.T) {
 	}
 }
 
-func TestAgentInfrastructureFailureEntersMaintenance(t *testing.T) {
+func TestAgentInfrastructureFailureRetriesThenKeepsRestoredSourceRunning(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 	runtime := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.0", ServerVersion: "v1.2.0"}, updateResult: AgentUpdateFailed, updateErr: errors.New("exit status 1")}
 	now := time.Now().UTC()
@@ -271,8 +271,8 @@ func TestAgentInfrastructureFailureEntersMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	job = loaded.Jobs[job.ID]
-	if job.Status != JobFailed || job.ServiceAvailable || loaded.DesiredState != DesiredMaintenance || job.ErrorCode != "agent_update_failed" {
-		t.Fatalf("failed Agent update did not enter maintenance: %#v", job)
+	if job.Status != JobFailed || !job.ServiceAvailable || loaded.DesiredState != DesiredRunning || job.ErrorCode != "agent_update_failed" || len(runtime.updates) != maxUpdateAttempts {
+		t.Fatalf("failed Agent update did not retain its restored source after three attempts: job=%#v updates=%d", job, len(runtime.updates))
 	}
 }
 

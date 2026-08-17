@@ -8,7 +8,7 @@ Compose path, output directory, service, image, digest, repository, or URL.
 The daemon has one production runtime: the receipt-bound split stack at
 `/var/dirextalk-message-server/split`. It observes and repairs only the exact
 Message Server, Agent, extension-runner, and core-runner identities recorded by
-that installation. The three Agent services run one `dirextalk/agent:latest`
+that installation. The three Agent services run one prepared `dirextalk/agent:vX.Y.Z`
 release image in three containers; the protected runtime records the expected
 formal version and source revision and the updater verifies both OCI labels.
 
@@ -142,16 +142,17 @@ The Agent wrapper receives:
 
 The Agent wrapper owns the one-image, three-container recreation. Both wrappers
 use exit `0` for success, `3` for an expected negative result before activation,
-and `1` for an infrastructure failure. Updates are forward-only: an
-infrastructure failure enters maintenance and requires manual intervention.
-The updater records success only when exit `0` has no error and post-inspection
-finds the target version. Exit `1` fails into maintenance even if that target is
-visible; exit `3` remains a running expected-negative only when post-inspection
-finds the original version. The updater never reactivates an older release.
-It does not back up, retain, or delete application images. After health and
-receipt commit, the protected wrapper owns precise cleanup of its unreferenced
-old image; neither the updater nor the wrapper may globally prune or force-delete
-a shared image.
+and `1` for an infrastructure failure. Each wrapper restores and verifies its
+receipt-bound original version after a failed apply. When post-inspection confirms
+that original version, the updater retries the complete update up to three total
+attempts. After the third failure it records the job failed but keeps the verified
+original release available in `running`; it enters `maintenance` only when neither
+the target nor the original receipt-bound runtime can be safely verified. Exit `3`
+remains a running expected-negative only when post-inspection finds the original
+version. The updater does not back up, retain, or delete application images. After
+health and receipt commit, the protected wrapper owns precise cleanup of its
+unreferenced old image; neither the updater nor the wrapper may globally prune or
+force-delete a shared image.
 
 The watchdog uses the same receipt-bound identities. It never discovers a
 release, pulls `latest`, or expands repair scope. It repairs only while desired

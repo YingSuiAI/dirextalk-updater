@@ -187,13 +187,13 @@ func (runtime *SplitAgentRuntime) CurrentVersion(ctx context.Context) (string, e
 	if err != nil {
 		return "", err
 	}
-	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE")
-	if err != nil || messageRef != "docker.io/dirextalk/message-server:latest" {
-		return "", fmt.Errorf("protected message-server image reference is invalid")
-	}
 	messageVersion, messageRevision, err := expectedReleaseIdentity(env, "DIREXTALK_MESSAGE_SERVER_VERSION", "DIREXTALK_MESSAGE_SOURCE_REVISION", true)
 	if err != nil {
 		return "", err
+	}
+	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE")
+	if err != nil || messageRef != "docker.io/dirextalk/message-server:"+messageVersion {
+		return "", fmt.Errorf("protected message-server image reference does not match its recorded version")
 	}
 	messageID, _, err := receiptServiceIDs(receipt)
 	if err != nil {
@@ -238,13 +238,13 @@ func (runtime *SplitAgentRuntime) Inspect(ctx context.Context) (AgentRuntimeStat
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
-	agentRef, err := exactPair(env, "DIREXTALK_AGENT_IMAGE")
-	if err != nil || agentRef != "docker.io/dirextalk/agent:latest" {
-		return AgentRuntimeStatus{}, fmt.Errorf("protected Agent image reference is invalid")
-	}
 	agentVersion, agentRevision, err := expectedReleaseIdentity(env, "DIREXTALK_AGENT_VERSION", "DIREXTALK_AGENT_SOURCE_REVISION", false)
 	if err != nil {
 		return AgentRuntimeStatus{}, err
+	}
+	agentRef, err := exactPair(env, "DIREXTALK_AGENT_IMAGE")
+	if err != nil || agentRef != "docker.io/dirextalk/agent:"+agentVersion {
+		return AgentRuntimeStatus{}, fmt.Errorf("protected Agent image reference does not match its recorded version")
 	}
 	messageID, agentIDs, err := receiptServiceIDs(receipt)
 	if err != nil {
@@ -254,13 +254,13 @@ func (runtime *SplitAgentRuntime) Inspect(ctx context.Context) (AgentRuntimeStat
 	if err != nil {
 		return AgentRuntimeStatus{}, err
 	}
-	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE")
-	if err != nil || messageRef != "docker.io/dirextalk/message-server:latest" {
-		return AgentRuntimeStatus{}, fmt.Errorf("protected message-server image reference is invalid")
-	}
 	messageVersion, messageRevision, err := expectedReleaseIdentity(env, "DIREXTALK_MESSAGE_SERVER_VERSION", "DIREXTALK_MESSAGE_SOURCE_REVISION", true)
 	if err != nil {
 		return AgentRuntimeStatus{}, err
+	}
+	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE")
+	if err != nil || messageRef != "docker.io/dirextalk/message-server:"+messageVersion {
+		return AgentRuntimeStatus{}, fmt.Errorf("protected message-server image reference does not match its recorded version")
 	}
 	serverVersion, err := runtime.inspectMessageServer(ctx, messageID, messageRef, messageVersion, messageRevision)
 	if err != nil {
