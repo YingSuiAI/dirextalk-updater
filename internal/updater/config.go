@@ -19,6 +19,7 @@ type Config struct {
 	StateDir         string `json:"state_dir"`
 	SocketPath       string `json:"socket_path"`
 	ControlTokenFile string `json:"control_token_file"`
+	WatchdogEnabled  bool   `json:"watchdog_enabled"`
 }
 
 func LoadConfig(reader io.Reader) (Config, error) {

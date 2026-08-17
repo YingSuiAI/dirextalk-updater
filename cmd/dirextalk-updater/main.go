@@ -81,8 +81,9 @@ func runServer(configPath string) error {
 	if err != nil {
 		return err
 	}
-	watchdog := updater.NewWatchdog(store, splitRuntime, hostGate)
-	watchdog.SetLogger(log.Printf)
+	if err := suppressDisabledWatchdog(context.Background(), config.WatchdogEnabled, store); err != nil {
+		return err
+	}
 	listener, err := updater.ListenUnix(config.SocketPath)
 	if err != nil {
 		return err
@@ -92,7 +93,13 @@ func runServer(configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go service.RunJobs(ctx)
-	go watchdog.Run(ctx)
+	if config.WatchdogEnabled {
+		watchdog := updater.NewWatchdog(store, splitRuntime, hostGate)
+		watchdog.SetLogger(log.Printf)
+		go watchdog.Run(ctx)
+	} else {
+		log.Printf("dirextalk updater resident watchdog is disabled by root configuration")
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -101,6 +108,22 @@ func runServer(configPath string) error {
 	}()
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve updater API: %w", err)
+	}
+	return nil
+}
+
+// suppressDisabledWatchdog clears stale status when the root-owned
+// configuration does not explicitly authorize resident host repair. Explicit
+// job execution and recovery retain their independent state and behavior.
+func suppressDisabledWatchdog(ctx context.Context, enabled bool, store *updater.StateStore) error {
+	if enabled {
+		return nil
+	}
+	if err := store.Update(ctx, func(state *updater.RuntimeState) error {
+		state.Watchdog = updater.WatchdogState{Status: updater.WatchdogSuppressed}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("suppress disabled watchdog state: %w", err)
 	}
 	return nil
 }

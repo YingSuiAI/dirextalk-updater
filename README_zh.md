@@ -28,13 +28,17 @@ go mod verify
   "schema_version": 1,
   "state_dir": "/var/lib/dirextalk-updater",
   "socket_path": "/run/dirextalk-updater/http.sock",
-  "control_token_file": "/etc/dirextalk-updater/control-token"
+  "control_token_file": "/etc/dirextalk-updater/control-token",
+  "watchdog_enabled": false
 }
 ```
 
 未知字段会被拒绝。配置与 control token 必须是 root 所有、权限严格为 `0600` 的
 普通非符号链接文件；状态通过受限权限的原子替换持久化。只接受当前状态 schema，
 不执行旧状态 migration。
+`watchdog_enabled` 是 root-owned 配置，默认值为 `false`。默认状态下 daemon 仍可
+处理显式控制/任务并完成既有任务的自动恢复，但不会周期性检查服务或自主修复/重启
+服务。只有宿主机管理员明确将其设为 `true` 时才启用常驻 watchdog。
 
 ## 冻结 Unix 控制 API
 
@@ -114,9 +118,10 @@ updater 不备份、保留或删除应用镜像。新运行时健康且 receipt 
 精确清理已无引用的旧镜像；updater 与 wrapper 都不得执行全局 prune，也不得强制删除
 共享镜像。
 
-watchdog 只使用 receipt-bound 身份，不发现 release、不拉取 `latest`、不扩大修复
-范围；只由单一五分钟 ticker 触发 reconcile，Docker event 不会额外触发监测，并且仅在
-desired state 为 `running` 时修复。
+仅当 root 配置明确将 `watchdog_enabled` 设为 `true` 时，watchdog 才使用
+receipt-bound 身份，不发现 release、不拉取 `latest`、不扩大修复范围；只由单一五分钟
+ticker 触发 reconcile，Docker event 不会额外触发监测，并且仅在 desired state 为
+`running` 时修复。默认关闭。
 
 ## 发布资产
 

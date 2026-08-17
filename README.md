@@ -45,7 +45,8 @@ The default config is `/etc/dirextalk-updater/config.json`:
   "schema_version": 1,
   "state_dir": "/var/lib/dirextalk-updater",
   "socket_path": "/run/dirextalk-updater/http.sock",
-  "control_token_file": "/etc/dirextalk-updater/control-token"
+  "control_token_file": "/etc/dirextalk-updater/control-token",
+  "watchdog_enabled": false
 }
 ```
 
@@ -53,6 +54,11 @@ Unknown fields are rejected. The config and control-token files must be
 root-owned regular non-symlink files with permissions exactly `0600`. Runtime
 state uses restrictive atomic replacement. There is no state migration: the
 daemon accepts only the current schema.
+`watchdog_enabled` is root-owned configuration and defaults to `false`. With
+the default, the daemon still serves explicit control/jobs and completes the
+existing job recovery flow, but it never periodically observes services or
+autonomously repairs/restarts them. Set it to `true` only when the host operator
+explicitly authorizes the resident watchdog.
 
 The split output directory must be root-owned mode `0700`; `.env`, `.manifest`,
 and `.cleanup-receipt` must be root-owned regular files with mode `0400`. Their
@@ -154,11 +160,13 @@ health and receipt commit, the protected wrapper owns precise cleanup of its
 unreferenced old image; neither the updater nor the wrapper may globally prune or
 force-delete a shared image.
 
-The watchdog uses the same receipt-bound identities. It never discovers a
-release, pulls `latest`, or expands repair scope. It repairs only while desired
-state is `running`, on one five-minute ticker, after three failed observations,
-with at most three attempts in ten minutes and a fifteen-minute degraded
-cooldown. Docker events do not trigger additional reconciliations.
+When root configuration explicitly sets `watchdog_enabled` to `true`, the
+watchdog uses the same receipt-bound identities. It never discovers a release,
+pulls `latest`, or expands repair scope. It repairs only while desired state is
+`running`, on one five-minute ticker, after three failed observations, with at
+most three attempts in ten minutes and a fifteen-minute degraded cooldown.
+Docker events do not trigger additional reconciliations. The default is
+disabled.
 
 ## Release assets
 
