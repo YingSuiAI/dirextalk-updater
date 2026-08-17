@@ -10,13 +10,33 @@ func TestLoadConfigAcceptsOnlyUpdaterOwnedPaths(t *testing.T) {
 		"schema_version": 1,
 		"state_dir": "/var/lib/dirextalk-updater",
 		"socket_path": "/run/dirextalk-updater/http.sock",
-		"control_token_file": "/etc/dirextalk-updater/control-token"
+		"control_token_file": "/etc/dirextalk-updater/control-token",
+		"watchdog_enabled": false
 	}`))
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if config.StateDir != "/var/lib/dirextalk-updater" || config.SocketPath != "/run/dirextalk-updater/http.sock" {
 		t.Fatalf("unexpected config: %#v", config)
+	}
+	if config.WatchdogEnabled {
+		t.Fatalf("watchdog must be disabled unless root configuration explicitly enables it: %#v", config)
+	}
+}
+
+func TestLoadConfigEnablesWatchdogOnlyWhenExplicitlyConfigured(t *testing.T) {
+	config, err := LoadConfig(strings.NewReader(`{
+		"schema_version": 1,
+		"state_dir": "/var/lib/dirextalk-updater",
+		"socket_path": "/run/dirextalk-updater/http.sock",
+		"control_token_file": "/etc/dirextalk-updater/control-token",
+		"watchdog_enabled": true
+	}`))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !config.WatchdogEnabled {
+		t.Fatalf("explicit watchdog enablement was lost: %#v", config)
 	}
 }
 

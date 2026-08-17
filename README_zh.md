@@ -28,13 +28,17 @@ go mod verify
   "schema_version": 1,
   "state_dir": "/var/lib/dirextalk-updater",
   "socket_path": "/run/dirextalk-updater/http.sock",
-  "control_token_file": "/etc/dirextalk-updater/control-token"
+  "control_token_file": "/etc/dirextalk-updater/control-token",
+  "watchdog_enabled": false
 }
 ```
 
 未知字段会被拒绝。配置与 control token 必须是 root 所有、权限严格为 `0600` 的
 普通非符号链接文件；状态通过受限权限的原子替换持久化。只接受当前状态 schema，
 不执行旧状态 migration。
+`watchdog_enabled` 是 root-owned 配置，默认值为 `false`。默认状态下 daemon 仍可
+处理显式控制/任务并完成既有任务的自动恢复，但不会周期性检查服务或自主修复/重启
+服务。只有宿主机管理员明确将其设为 `true` 时才启用常驻 watchdog。
 
 ## 冻结 Unix 控制 API
 
