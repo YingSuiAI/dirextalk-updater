@@ -1,15 +1,21 @@
 package updater
 
 import (
-	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
 	"testing"
 )
 
-func TestControlStatusReadsPinnedRuntimeAndExposesReadiness(t *testing.T) {
-	service, _ := newTestService(t)
+func TestControlStatusExposesOnlyUpdaterReadiness(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	direct := &directControlRuntime{currentVersion: "v1.2.0"}
+	agent := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.1", ServerVersion: "v1.2.0"}, statusErr: errors.New("unavailable"), admissionErr: errors.New("unavailable")}
+	service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(agent))
+	if err != nil {
+		t.Fatal(err)
+	}
 	unauthorized := postJSON(t, service.Handler(), controlStatusPath, `{}`, "", "")
 	if unauthorized.Code != http.StatusUnauthorized {
 		t.Fatalf("status without control token: %d %s", unauthorized.Code, unauthorized.Body.String())
@@ -25,10 +31,24 @@ func TestControlStatusReadsPinnedRuntimeAndExposesReadiness(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("status: %d %s", response.Code, response.Body.String())
 	}
+	wireBody := append([]byte(nil), response.Body.Bytes()...)
 	var status StatusResponse
 	decodeResponse(t, response, &status)
-	if !status.Available || !status.UpdaterReady || status.CurrentVersion != "v1.0.0" || status.DesiredState != DesiredRunning || status.ActiveJob != nil || status.Agent.Available || len(status.Agent.Reasons) != 1 || status.Agent.Reasons[0] != "agent_release_unavailable" {
+	if !status.Available || !status.UpdaterReady || status.DesiredState != DesiredRunning || status.ActiveJob != nil {
 		t.Fatalf("unexpected direct status: %#v", status)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(wireBody, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := wire["current_version"]; exists {
+		t.Fatalf("control status still presents the server version: %s", wireBody)
+	}
+	if _, exists := wire["agent"]; exists {
+		t.Fatalf("control status still presents Agent state: %s", wireBody)
+	}
+	if direct.currentCalls != 0 {
+		t.Fatalf("control status inspected the business runtime %d time(s)", direct.currentCalls)
 	}
 }
 
@@ -56,39 +76,5 @@ func TestControlStatusReportsReadyWithoutReleaseSource(t *testing.T) {
 	decodeResponse(t, response, &status)
 	if !status.UpdaterReady {
 		t.Fatalf("release-source-free updater did not report ready: %#v", status)
-	}
-}
-
-func TestControlStatusExposesReceiptBoundAgentVersion(t *testing.T) {
-	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
-	direct := &directControlRuntime{currentVersion: "v1.2.0"}
-	agent := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.1", ServerVersion: "v1.2.0"}}
-	service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(agent))
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := postJSON(t, service.Handler(), controlStatusPath, `{}`, testControlToken, "")
-	var status StatusResponse
-	decodeResponse(t, response, &status)
-	if status.CurrentVersion != "v1.2.0" || !status.Agent.Available || status.Agent.CurrentVersion != "v1.0.1" || len(status.Agent.Reasons) != 0 {
-		t.Fatalf("unexpected receipt-bound status: %#v", status)
-	}
-}
-
-type unavailableDirectRuntime struct{}
-
-func (unavailableDirectRuntime) CurrentVersion(context.Context) (string, error) {
-	return "", errors.New("unavailable")
-}
-
-func TestControlStatusFailsClosedWhenRuntimeVersionCannotBeRead(t *testing.T) {
-	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
-	service, err := NewService(store, testControlToken, WithDirectJobRuntime(unavailableDirectRuntime{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := postJSON(t, service.Handler(), controlStatusPath, `{}`, testControlToken, "")
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("unavailable runtime reported success: %d %s", response.Code, response.Body.String())
 	}
 }

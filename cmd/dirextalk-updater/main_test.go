@@ -26,6 +26,10 @@ func (productionRuntimeFixture) Inspect(context.Context) (updater.AgentRuntimeSt
 	return updater.AgentRuntimeStatus{CurrentVersion: "v1.0.1", ServerVersion: "v1.2.3"}, nil
 }
 
+func (productionRuntimeFixture) InspectForUpdate(context.Context) (updater.AgentRuntimeStatus, error) {
+	return updater.AgentRuntimeStatus{CurrentVersion: "v1.0.1", ServerVersion: "v1.2.3"}, nil
+}
+
 func (productionRuntimeFixture) Update(context.Context, updater.AgentRelease) (updater.AgentUpdateResult, error) {
 	return updater.AgentUpdateSucceeded, nil
 }
@@ -49,7 +53,23 @@ func TestProductionServiceRegistersDirectAndAgentRuntimes(t *testing.T) {
 	if err := json.Unmarshal(directResponse.Body.Bytes(), &direct); err != nil {
 		t.Fatal(err)
 	}
-	if direct.CurrentVersion != "v1.2.3" || !direct.Agent.Available || direct.Agent.CurrentVersion != "v1.0.1" {
-		t.Fatalf("receipt-bound component status = %#v", direct)
+	if !direct.Available || !direct.UpdaterReady {
+		t.Fatalf("updater status = %#v", direct)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(directResponse.Body.Bytes(), &wire); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := wire["current_version"]; exists {
+		t.Fatalf("updater status presented a component version: %s", directResponse.Body.String())
+	}
+
+	agentRequest := httptest.NewRequest(http.MethodPost, "/_dirextalk/updater/v1/control/jobs", strings.NewReader(`{"component":"agent","target_version":"v1.0.2","minimum_server_version":"v1.2.0","idempotency_key":"2d4d8444-2b3d-4f8f-8503-910f58b5b1df","confirm":"apply_release_change"}`))
+	agentRequest.Header.Set("X-Dirextalk-Control-Token", "control-token")
+	agentRequest.Header.Set("Content-Type", "application/json")
+	agentResponse := httptest.NewRecorder()
+	service.Handler().ServeHTTP(agentResponse, agentRequest)
+	if agentResponse.Code != http.StatusAccepted {
+		t.Fatalf("Agent runtime was not registered: %d %s", agentResponse.Code, agentResponse.Body.String())
 	}
 }

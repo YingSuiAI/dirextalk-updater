@@ -70,20 +70,15 @@ root-owned control token. The authenticated Message Server obtains centrally
 authorized targets. The updater never discovers a release channel and never
 contacts GitHub.
 
-`POST /control/status` accepts exactly `{}`. It reads both component versions
-from the receipt-bound runtime and returns one current shape:
+`POST /control/status` accepts exactly `{}`. It reports only the updater's own
+availability/readiness, desired state, active job, and watchdog state. It does
+not inspect or present Message Server or Agent versions:
 
 ```json
 {
   "available": true,
   "updater_ready": true,
-  "current_version": "v1.2.0",
   "desired_state": "running",
-  "agent": {
-    "available": true,
-    "current_version": "v1.0.1",
-    "reasons": []
-  },
   "watchdog": {
     "status": "healthy",
     "degraded": false,
@@ -96,9 +91,8 @@ from the receipt-bound runtime and returns one current shape:
 
 While a job is active, `active_job` additionally contains `job_id`,
 `component`, `status`, `current_version`, `target_version`, and
-`service_available`. Agent inspection failure is represented by
-`agent.available=false` plus a stable reason; it does not replace the
-receipt-bound Message Server version.
+`service_available`. Component APIs own current/latest version presentation;
+an unhealthy component therefore does not make updater status unavailable.
 
 `POST /control/jobs` accepts exactly five fields:
 
@@ -115,12 +109,16 @@ receipt-bound Message Server version.
 `component` is only `server` or `agent`. A server job requires
 `minimum_server_version` to be the empty string. An Agent job requires a
 canonical nonempty minimum supplied by the authenticated Message Server. After
-acquiring the host mutation gate, the updater re-inspects the receipt-bound
-running Message Server and rejects the Agent job unless that actual version
+acquiring the host mutation gate, the updater derives the current Agent version
+from the exact protected receipt, environment, three container identities, and
+shared image release identity without requiring the current Agent runners to
+be healthy. This deliberately permits a broken runner to enter the canonical
+recovery update. The updater separately re-inspects the exact receipt-bound,
+healthy Message Server and rejects the Agent job unless that actual version
 satisfies the stable minimum. A development-channel Message Server receipt is
-valid for server status and same-channel server updates, but cannot satisfy an
-Agent stable minimum. Both targets must be canonical and newer than the
-receipt-bound current component version.
+valid for same-channel server updates, but cannot satisfy an Agent stable
+minimum. Both targets must be canonical and newer than the receipt-bound
+current component version.
 
 The idempotency key binds component, target, and Agent minimum. Replay through
 the same `/control/jobs` shape rotates only the per-job bearer. Job creation and
@@ -154,11 +152,18 @@ health and receipt commit, the protected wrapper owns precise cleanup of its
 unreferenced old image; neither the updater nor the wrapper may globally prune or
 force-delete a shared image.
 
-The watchdog uses the same receipt-bound identities. It never discovers a
-release, pulls `latest`, or expands repair scope. It repairs only while desired
-state is `running`, on one five-minute ticker, after three failed observations,
-with at most three attempts in ten minutes and a fifteen-minute degraded
-cooldown. Docker events do not trigger additional reconciliations.
+Agent runner health is relaxed only for pre-update admission. Every successful
+Agent update, retry/rollback decision, and watchdog observation still requires
+the full exact Message Server, Agent, extension-runner, and core-runner runtime
+to pass its normal health inspection.
+
+When root configuration explicitly sets `watchdog_enabled` to `true`, the
+watchdog uses the same receipt-bound identities. It never discovers a release,
+pulls `latest`, or expands repair scope. It repairs only while desired state is
+`running`, on one five-minute ticker, after three failed observations, with at
+most three attempts in ten minutes and a fifteen-minute degraded cooldown.
+Docker events do not trigger additional reconciliations. The default is
+disabled.
 
 ## Release assets
 

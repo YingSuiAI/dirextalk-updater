@@ -34,20 +34,12 @@ type ActiveJobStatus struct {
 	ServiceAvailable bool             `json:"service_available"`
 }
 
-type ComponentStatus struct {
-	Available      bool     `json:"available"`
-	CurrentVersion string   `json:"current_version,omitempty"`
-	Reasons        []string `json:"reasons"`
-}
-
 type StatusResponse struct {
-	Available      bool               `json:"available"`
-	UpdaterReady   bool               `json:"updater_ready"`
-	CurrentVersion string             `json:"current_version"`
-	DesiredState   DesiredState       `json:"desired_state"`
-	Agent          ComponentStatus    `json:"agent"`
-	ActiveJob      *ActiveJobStatus   `json:"active_job,omitempty"`
-	Watchdog       WatchdogStatusView `json:"watchdog"`
+	Available    bool               `json:"available"`
+	UpdaterReady bool               `json:"updater_ready"`
+	DesiredState DesiredState       `json:"desired_state"`
+	ActiveJob    *ActiveJobStatus   `json:"active_job,omitempty"`
+	Watchdog     WatchdogStatusView `json:"watchdog"`
 }
 
 type WatchdogStatusView struct {
@@ -72,35 +64,15 @@ func (service *Service) getStatus(response http.ResponseWriter, request *http.Re
 		writeAPIError(response, http.StatusServiceUnavailable, "updater_not_ready")
 		return
 	}
-	serverVersion, err := service.directRuntime.CurrentVersion(request.Context())
-	if err != nil {
-		writeAPIError(response, http.StatusServiceUnavailable, "runtime_status_unavailable")
-		return
-	}
-	if _, err := parseCanonicalServerVersion("server current version", serverVersion); err != nil {
-		writeAPIError(response, http.StatusServiceUnavailable, "runtime_status_unavailable")
-		return
-	}
 	state, err := service.store.Load(request.Context())
 	if err != nil {
 		writeAPIError(response, http.StatusInternalServerError, "state_read_failed")
 		return
 	}
 	status := StatusResponse{
-		Available: true, CurrentVersion: serverVersion,
+		Available:    true,
 		DesiredState: state.DesiredState,
-		Agent:        ComponentStatus{Available: false, Reasons: []string{"agent_release_unavailable"}},
 		Watchdog:     publicWatchdogStatus(state.Watchdog),
-	}
-	if service.agentRuntime != nil {
-		status.Agent.Reasons = []string{"agent_receipt_unavailable"}
-		if agent, inspectErr := service.agentRuntime.Inspect(request.Context()); inspectErr == nil {
-			if _, versionErr := parseCanonicalVersion("Agent current version", agent.CurrentVersion); versionErr == nil && agent.ServerVersion == serverVersion {
-				status.Agent = ComponentStatus{Available: true, CurrentVersion: agent.CurrentVersion, Reasons: []string{}}
-			} else {
-				status.Agent.Reasons = []string{"agent_receipt_invalid"}
-			}
-		}
 	}
 	for _, job := range state.Jobs {
 		if !job.Status.active() {

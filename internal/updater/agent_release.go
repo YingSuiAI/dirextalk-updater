@@ -79,6 +79,7 @@ const (
 )
 
 type AgentJobRuntime interface {
+	InspectForUpdate(context.Context) (AgentRuntimeStatus, error)
 	Inspect(context.Context) (AgentRuntimeStatus, error)
 	Update(context.Context, AgentRelease) (AgentUpdateResult, error)
 }
@@ -269,6 +270,46 @@ func (runtime *SplitAgentRuntime) Inspect(ctx context.Context) (AgentRuntimeStat
 	return AgentRuntimeStatus{CurrentVersion: currentVersion, ServerVersion: serverVersion}, nil
 }
 
+// InspectForUpdate verifies the protected Agent release identity without
+// turning the current Agent health into an admission gate. This lets the
+// protected update wrapper repair a receipt-bound release whose runners are
+// unhealthy, while the normal Inspect path remains the post-update and
+// watchdog health authority.
+func (runtime *SplitAgentRuntime) InspectForUpdate(ctx context.Context) (AgentRuntimeStatus, error) {
+	if runtime == nil || runtime.runner == nil {
+		return AgentRuntimeStatus{}, fmt.Errorf("Agent runtime is not configured")
+	}
+	env, receipt, err := runtime.readProtectedControlFiles()
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	agentVersion, agentRevision, err := expectedReleaseIdentity(env, "DIREXTALK_AGENT_VERSION", "DIREXTALK_AGENT_SOURCE_REVISION", false)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	agentRef, err := exactPair(env, "DIREXTALK_AGENT_IMAGE")
+	if err != nil || agentRef != "docker.io/dirextalk/agent:"+agentVersion {
+		return AgentRuntimeStatus{}, fmt.Errorf("protected Agent image reference does not match its recorded version")
+	}
+	_, agentIDs, err := receiptServiceIDs(receipt)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	currentVersion, err := runtime.inspectAgentContainerIdentities(ctx, agentRef, agentVersion, agentRevision, agentIDs)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	messageVersion, _, err := expectedReleaseIdentity(env, "DIREXTALK_MESSAGE_SERVER_VERSION", "DIREXTALK_MESSAGE_SOURCE_REVISION", true)
+	if err != nil {
+		return AgentRuntimeStatus{}, err
+	}
+	messageRef, err := exactPair(env, "DIREXTALK_MESSAGE_SERVER_IMAGE")
+	if err != nil || messageRef != "docker.io/dirextalk/message-server:"+messageVersion {
+		return AgentRuntimeStatus{}, fmt.Errorf("protected message-server image reference does not match its recorded version")
+	}
+	return AgentRuntimeStatus{CurrentVersion: currentVersion, ServerVersion: messageVersion}, nil
+}
+
 func (runtime *SplitAgentRuntime) Update(ctx context.Context, release AgentRelease) (AgentUpdateResult, error) {
 	if runtime == nil || runtime.runner == nil || runtime.validateExecutable == nil {
 		return AgentUpdateFailed, fmt.Errorf("Agent runtime is not configured")
@@ -437,6 +478,22 @@ func receiptServiceIDs(receipt []byte) (string, map[string]string, error) {
 }
 
 func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, imageRef, expectedVersion, expectedRevision string, ids map[string]string) (string, error) {
+	imageID, err := runtime.inspectAgentContainerImage(ctx, imageRef, ids, true)
+	if err != nil {
+		return "", err
+	}
+	return runtime.inspectStableImageVersion(ctx, imageID, expectedVersion, expectedRevision)
+}
+
+func (runtime *SplitAgentRuntime) inspectAgentContainerIdentities(ctx context.Context, imageRef, expectedVersion, expectedRevision string, ids map[string]string) (string, error) {
+	imageID, err := runtime.inspectAgentContainerImage(ctx, imageRef, ids, false)
+	if err != nil {
+		return "", err
+	}
+	return runtime.inspectStableImageVersion(ctx, imageID, expectedVersion, expectedRevision)
+}
+
+func (runtime *SplitAgentRuntime) inspectAgentContainerImage(ctx context.Context, imageRef string, ids map[string]string, requireHealthy bool) (string, error) {
 	imageID := ""
 	for _, service := range []string{"agent", "extension-runner", "core-runner"} {
 		output, err := runtime.runner.Run(ctx, "docker", "inspect", "--format", "{{.Id}}|{{.Config.Image}}|{{.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", ids[service])
@@ -444,7 +501,10 @@ func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, im
 			return "", fmt.Errorf("inspect receipt-bound %s: %w", service, err)
 		}
 		parts := strings.Split(strings.TrimSpace(string(output)), "|")
-		if len(parts) != 5 || parts[0] != ids[service] || parts[1] != imageRef || parts[3] != "running" || parts[4] != "healthy" {
+		if len(parts) != 5 || parts[0] != ids[service] || parts[1] != imageRef || parts[2] == "" {
+			return "", fmt.Errorf("receipt-bound %s does not match the protected image identity", service)
+		}
+		if requireHealthy && (parts[3] != "running" || parts[4] != "healthy") {
 			return "", fmt.Errorf("receipt-bound %s is not healthy on the protected image", service)
 		}
 		if imageID == "" {
@@ -453,7 +513,7 @@ func (runtime *SplitAgentRuntime) inspectAgentContainers(ctx context.Context, im
 			return "", fmt.Errorf("Agent services do not use one image ID")
 		}
 	}
-	return runtime.inspectStableImageVersion(ctx, imageID, expectedVersion, expectedRevision)
+	return imageID, nil
 }
 
 func (runtime *SplitAgentRuntime) inspectMessageServer(ctx context.Context, id, imageRef, expectedVersion, expectedRevision string) (string, error) {

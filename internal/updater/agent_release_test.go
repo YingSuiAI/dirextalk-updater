@@ -20,11 +20,18 @@ type fakeAgentJobRuntime struct {
 	mu                sync.Mutex
 	status            AgentRuntimeStatus
 	statusErr         error
+	admissionErr      error
 	postInspectErr    error
 	postUpdateVersion string
 	updateResult      AgentUpdateResult
 	updateErr         error
 	updates           []AgentRelease
+}
+
+func (runtime *fakeAgentJobRuntime) InspectForUpdate(context.Context) (AgentRuntimeStatus, error) {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	return runtime.status, runtime.admissionErr
 }
 
 func (runtime *fakeAgentJobRuntime) Inspect(context.Context) (AgentRuntimeStatus, error) {
@@ -108,6 +115,40 @@ func TestSplitRuntimeAcceptsVersionTagWithExpectedReleaseIdentity(t *testing.T) 
 	}
 }
 
+func TestSplitRuntimeUpdateAdmissionAcceptsUnhealthyProtectedRunners(t *testing.T) {
+	const (
+		imageRef = "docker.io/dirextalk/agent:v1.0.72"
+		version  = "v1.0.72"
+		revision = "90b065df5c042e1f75dd3fab36876e8e47953d00"
+		imageID  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	runner := &queuedAgentHostRunner{outputs: [][]byte{
+		[]byte("agent-id|" + imageRef + "|" + imageID + "|running|healthy\n"),
+		[]byte("extension-id|" + imageRef + "|" + imageID + "|running|unhealthy\n"),
+		[]byte("core-id|" + imageRef + "|" + imageID + "|exited|unhealthy\n"),
+		[]byte(version + "|" + revision + "\n"),
+	}}
+	runtime := &SplitAgentRuntime{runner: runner}
+	ids := map[string]string{"agent": "agent-id", "extension-runner": "extension-id", "core-runner": "core-id"}
+	got, err := runtime.inspectAgentContainerIdentities(context.Background(), imageRef, version, revision, ids)
+	if err != nil || got != version || runner.calls != len(runner.outputs) {
+		t.Fatalf("update admission identity: version=%q calls=%d err=%v", got, runner.calls, err)
+	}
+}
+
+func TestSplitRuntimeHealthInspectionStillRejectsUnhealthyRunner(t *testing.T) {
+	const imageRef = "docker.io/dirextalk/agent:v1.0.72"
+	runner := &queuedAgentHostRunner{outputs: [][]byte{
+		[]byte("agent-id|" + imageRef + "|sha256:image|running|healthy\n"),
+		[]byte("extension-id|" + imageRef + "|sha256:image|running|unhealthy\n"),
+	}}
+	runtime := &SplitAgentRuntime{runner: runner}
+	ids := map[string]string{"agent": "agent-id", "extension-runner": "extension-id", "core-runner": "core-id"}
+	if _, err := runtime.inspectAgentContainers(context.Background(), imageRef, "v1.0.72", "90b065df5c042e1f75dd3fab36876e8e47953d00", ids); err == nil {
+		t.Fatal("full health inspection accepted an unhealthy runner")
+	}
+}
+
 func TestSplitAgentUpdatePassesBoundThreeArgumentContract(t *testing.T) {
 	runner := &recordingAgentHostRunner{}
 	runtime := &SplitAgentRuntime{outputDir: fixedSplitAgentOutputDir, updatePath: fixedSplitAgentUpdatePath, runner: runner, validateExecutable: func(string) error { return nil }}
@@ -154,11 +195,56 @@ func TestAgentJobRequiresMinimumAndRevalidatesReceiptServer(t *testing.T) {
 			t.Fatalf("invalid minimum accepted: %s -> %d %s", body, response.Code, response.Body.String())
 		}
 	}
-	runtime.status.ServerVersion = "v1.1.4"
 	direct.currentVersion = "v1.1.4"
+	runtime.status.ServerVersion = "v1.1.4"
 	response := postJSON(t, service.Handler(), controlJobsPath, agentJobRequest("v1.1.0", "v1.1.5", "3e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
 	if response.Code != http.StatusConflict || response.Body.String() != "{\"error\":\"agent_requires_newer_server\"}\n" {
 		t.Fatalf("receipt-bound server gate not enforced: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestAgentJobAdmissionAllowsUnhealthyReceiptBoundRunners(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	runtime := &fakeAgentJobRuntime{
+		status:    AgentRuntimeStatus{CurrentVersion: "v1.0.0", ServerVersion: "v1.2.0"},
+		statusErr: errors.New("extension-runner is unhealthy"),
+	}
+	direct := &directControlRuntime{currentVersion: "v1.2.0"}
+	service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(runtime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := postJSON(t, service.Handler(), controlJobsPath, agentJobRequest("v1.1.0", "v1.1.5", "6e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("unhealthy source could not enter its recovery update: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestAgentJobAdmissionStillRequiresHealthyReceiptBoundServer(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	runtime := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.0", ServerVersion: "v1.2.0"}}
+	direct := &receiptDirectRuntime{current: "v1.2.0", statusErr: errors.New("message-server is unhealthy")}
+	service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(runtime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := postJSON(t, service.Handler(), controlJobsPath, agentJobRequest("v1.1.0", "v1.1.5", "9e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
+	if response.Code != http.StatusServiceUnavailable || response.Body.String() != "{\"error\":\"runtime_status_unavailable\"}\n" {
+		t.Fatalf("unhealthy Message Server passed Agent admission: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestAgentJobAdmissionRejectsDifferentProtectedServerSnapshot(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state.json"))
+	runtime := &fakeAgentJobRuntime{status: AgentRuntimeStatus{CurrentVersion: "v1.0.0", ServerVersion: "v1.1.9"}}
+	direct := &directControlRuntime{currentVersion: "v1.2.0"}
+	service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(runtime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := postJSON(t, service.Handler(), controlJobsPath, agentJobRequest("v1.1.0", "v1.1.5", "ae4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
+	if response.Code != http.StatusServiceUnavailable || response.Body.String() != "{\"error\":\"runtime_status_unavailable\"}\n" {
+		t.Fatalf("different protected snapshots passed Agent admission: %d %s", response.Code, response.Body.String())
 	}
 }
 
@@ -169,12 +255,6 @@ func TestDevelopmentServerReceiptIsValidButCannotSatisfyStableAgentMinimum(t *te
 	service, err := NewService(store, testControlToken, WithDirectJobRuntime(direct), WithAgentJobRuntime(runtime))
 	if err != nil {
 		t.Fatal(err)
-	}
-	status := postJSON(t, service.Handler(), controlStatusPath, `{}`, testControlToken, "")
-	var payload StatusResponse
-	decodeResponse(t, status, &payload)
-	if !payload.Available || !payload.Agent.Available || payload.CurrentVersion != "dev1.2.0" {
-		t.Fatalf("valid development receipt was rejected: %#v", payload)
 	}
 	response := postJSON(t, service.Handler(), controlJobsPath, agentJobRequest("v1.1.0", "v1.1.5", "8e4d8444-2b3d-4f8f-8503-910f58b5b1df"), testControlToken, "")
 	if response.Code != http.StatusConflict || response.Body.String() != "{\"error\":\"agent_requires_newer_server\"}\n" {
@@ -205,10 +285,10 @@ func TestAgentJobRevalidatesReceiptAfterHostGate(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("job did not cancel active repair")
 	}
+	direct.currentVersion = "v1.1.4"
 	runtime.mu.Lock()
 	runtime.status.ServerVersion = "v1.1.4"
 	runtime.mu.Unlock()
-	direct.currentVersion = "v1.1.4"
 	releaseRepair()
 	select {
 	case <-done:

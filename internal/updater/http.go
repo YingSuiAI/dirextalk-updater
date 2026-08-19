@@ -363,7 +363,7 @@ func (service *Service) inspectJobRuntime(ctx context.Context, component Release
 		version, err := service.directRuntime.CurrentVersion(ctx)
 		return version, version, err
 	}
-	status, err := service.agentRuntime.Inspect(ctx)
+	status, err := service.agentRuntime.InspectForUpdate(ctx)
 	if err != nil {
 		return "", "", err
 	}

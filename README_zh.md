@@ -42,19 +42,14 @@ API 前缀是 `/_dirextalk/updater/v1/`，所有 control route 都要求 root-ow
 token。经认证的 Message Server 负责取得中台授权目标；updater 不发现本地发布渠道，
 也不访问 GitHub。
 
-`POST /control/status` 只接受 `{}`，并从 receipt-bound runtime 读取两个组件：
+`POST /control/status` 只接受 `{}`，仅返回 updater 自身的可用/就绪状态、期望状态、
+活动任务和 watchdog 状态；它不读取或展示 Message Server、Agent 版本：
 
 ```json
 {
   "available": true,
   "updater_ready": true,
-  "current_version": "v1.2.0",
   "desired_state": "running",
-  "agent": {
-    "available": true,
-    "current_version": "v1.0.1",
-    "reasons": []
-  },
   "watchdog": {
     "status": "healthy",
     "degraded": false,
@@ -65,9 +60,9 @@ token。经认证的 Message Server 负责取得中台授权目标；updater 不
 }
 ```
 
-活动任务通过 `active_job.component` 明确属于 `server` 或 `agent`。Agent 检查失败时
-返回 `agent.available=false` 和稳定 reason，不会替换 receipt-bound Message Server
-的顶层 `current_version`。
+活动任务通过 `active_job.component` 明确属于 `server` 或 `agent`，并保留任务自己的
+当前/目标版本与可用状态。组件接口负责 current/latest 版本展示，因此组件不健康不会
+让 updater 状态接口本身不可用。
 
 `POST /control/jobs` 严格只接受五个字段：
 
@@ -83,10 +78,12 @@ token。经认证的 Message Server 负责取得中台授权目标；updater 不
 
 `component` 只能是 `server` 或 `agent`。server 任务要求
 `minimum_server_version` 存在且为空字符串；Agent 任务要求该字段是认证 Message
-Server 提供的 canonical 非空版本。updater 获得宿主机 mutation gate 后，会重新读取
-receipt-bound 运行中 Message Server 的真实版本，不满足 stable 最低版本就拒绝排队。
-开发渠道 Message Server receipt 可用于服务端状态及同渠道服务端更新，但不能满足
-Agent 的 stable 最低版本。两个组件的 target 都必须 canonical 且高于各自实际当前版本。
+Server 提供的 canonical 非空版本。updater 获得宿主机 mutation gate 后，从受保护的
+receipt、环境文件、三个容器身份以及共享镜像发布身份推导当前 Agent 版本，但不要求
+现有 Agent runners 健康，从而允许损坏的 runner 进入 canonical 恢复更新。同时 updater
+会单独重新检查 receipt-bound Message Server 的精确身份与健康状态，不满足 stable
+最低版本就拒绝排队。开发渠道 Message Server receipt 可用于同渠道服务端更新，但不能
+满足 Agent 的 stable 最低版本。两个组件的 target 都必须 canonical 且高于各自实际当前版本。
 
 幂等键同时绑定 component、target 和 Agent minimum；幂等重放仍使用相同
 `/control/jobs` DTO，只轮换 job bearer。任务创建与 `upgrading` 状态原子提交，同时只
@@ -114,9 +111,14 @@ updater 不备份、保留或删除应用镜像。新运行时健康且 receipt 
 精确清理已无引用的旧镜像；updater 与 wrapper 都不得执行全局 prune，也不得强制删除
 共享镜像。
 
-watchdog 只使用 receipt-bound 身份，不发现 release、不拉取 `latest`、不扩大修复
-范围；只由单一五分钟 ticker 触发 reconcile，Docker event 不会额外触发监测，并且仅在
-desired state 为 `running` 时修复。
+Agent runner 健康仅在更新前准入阶段放宽。成功更新、重试/回滚判定以及 watchdog
+观察仍要求精确绑定的 Message Server、Agent、extension-runner、core-runner 全部通过
+原有完整健康检查。
+
+仅当 root 配置明确将 `watchdog_enabled` 设为 `true` 时，watchdog 才使用
+receipt-bound 身份，不发现 release、不拉取 `latest`、不扩大修复范围；只由单一五分钟
+ticker 触发 reconcile，Docker event 不会额外触发监测，并且仅在 desired state 为
+`running` 时修复。默认关闭。
 
 ## 发布资产
 

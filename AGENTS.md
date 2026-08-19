@@ -1,6 +1,6 @@
 # Dirextalk Updater
 
-`dirextalk-updater` is the root host recovery boundary for a containerized message server. Keep it independent so version status, upgrade progress, restart, desired state, and watchdog recovery remain available while the app is down.
+`dirextalk-updater` is the root host mutation and recovery boundary for a containerized message server. Keep it independent so upgrade progress, restart, desired state, and watchdog recovery remain available while the app is down; component APIs, not the updater status route, own version presentation.
 
 ## Supported Contract
 
@@ -18,6 +18,7 @@
 - Server and Agent release wrappers own the receipt-bound original image and restore it after a failed apply. The updater retries a fully restored update at most three times; after the final failure it keeps a verified original release running, and enters maintenance only when the original release cannot be verified.
 - The updater does not back up, retain, or delete application images. Protected wrappers own exact rollback to their receipt-bound version tag and precise cleanup of an unreferenced old image; never add global prune or forced shared-image deletion here.
 - The authenticated upstream server owns central target-version authorization. The updater accepts one five-field `server|agent` job shape, revalidates the receipt-bound runtime, and never rediscovers release metadata. It does not accept plan tokens, client versions, compatibility requests, or old state schemas.
+- Agent job admission verifies the exact protected receipt, environment, container, and image release identity without requiring the current Agent runners to be healthy. The exact receipt-bound Message Server must still be healthy and satisfy the stable minimum; post-update and watchdog inspection still require the complete runtime to be healthy.
 - The watchdog operates only fixed code-owned services and the current receipt-bound canonical image identity. A single five-minute ticker owns reconciliation; Docker events do not bypass the interval. It does not discover releases, pull `latest`, migrate, or expand its repair scope.
 
 ## Change And Verification
